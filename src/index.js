@@ -12,7 +12,7 @@
  *   VWORLD_DOMAIN    (선택) 브이월드 키 발급 때 등록한 서비스 URL
  */
 
-const SERVER_INFO = { name: 'my-mcp', version: '0.2.0' };
+const SERVER_INFO = { name: 'my-mcp', version: '0.3.0' };
 const MAX_TEXT = 20000;
 
 /* ===================== 공용 도우미 ===================== */
@@ -56,6 +56,21 @@ function xmlItems(xml) {
   }
   const total = Number(xml.match(/<totalCount>(\d+)<\/totalCount>/)?.[1] ?? items.length);
   return { items, total };
+}
+
+/** 공공데이터포털 응답(JSON 또는 XML) → items 배열 */
+function parseDataGoKr(text) {
+  const t = text.trim();
+  if (t.startsWith('{')) {
+    const d = JSON.parse(t);
+    const res = d.response || d;
+    const code = res.header?.resultCode;
+    if (code && !/^0+$/.test(String(code))) throw new UserError(`공공데이터포털 오류(${code}): ${res.header?.resultMsg || ''}`);
+    const items = res.body?.items?.item;
+    const arr = items == null || items === '' ? [] : Array.isArray(items) ? items : [items];
+    return { items: arr.map(o => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, v == null ? '' : String(v).trim()]))), total: Number(res.body?.totalCount ?? arr.length) };
+  }
+  return xmlItems(t);
 }
 
 const asArray = v => (v == null ? [] : Array.isArray(v) ? v : [v]);
@@ -175,7 +190,16 @@ async function realTrade(env, { 유형 = '아파트', 지역, 계약년월, 단�
   if (동) items = items.filter(i => (i.umdNm || '').includes(동));
   if (!items.length) return `${지역}(${code}) ${ym} ${유형} 거래가 없어요${단지명 ? ` (단지명 "${단지명}")` : ''}.`;
   items.sort((a, b) => (Number(b.dealDay) || 0) - (Number(a.dealDay) || 0));
-  const rows = items.slice(0, 80).map(i => {
+  const groups = {};
+  for (const i of items) {
+    if (i.cdealType) continue;
+    const k = `${i.umdNm || ''} ${i.aptNm || i.mhouseNm || '-'}`;
+    const v = Number(String(i.dealAmount || '').replace(/,/g, '')) || 0;
+    (groups[k] ||= []).push(v);
+  }
+  const summary = Object.entries(groups).sort((a, b) => b[1].length - a[1].length).slice(0, 15)
+    .map(([k, v]) => `• ${k}: ${v.length}건, ${(Math.min(...v) / 10000).toFixed(2)}~${(Math.max(...v) / 10000).toFixed(2)}억`).join('\n');
+  const rows = items.slice(0, 200).map(i => {
     const name = i.aptNm || i.mhouseNm || '-';
     const amt = (i.dealAmount || '').replace(/,/g, '').trim();
     const eok = amt ? `${(Number(amt) / 10000).toFixed(2)}억` : '-';
@@ -183,11 +207,26 @@ async function realTrade(env, { 유형 = '아파트', 지역, 계약년월, 단�
       (i.cdealType ? ' | 해제' : '') + (i.dealingGbn ? ` | ${i.dealingGbn}` : '');
   });
   return cut(`${유형} 매매 실거래 — ${지역}(${code}) ${ym}, 전체 ${total}건 중 조건에 맞는 ${items.length}건\n` +
+    `[거래 많은 단지 요약 (해제 제외)]\n${summary}\n\n[상세 — 최근 계약일 순]\n` +
     `계약일 | 동·지번 | 단지 | 전용면적 | 층 | 거래금액\n` + rows.join('\n') +
-    (items.length > 80 ? `\n…외 ${items.length - 80}건` : '') + '\n\n출처: 국토교통부 실거래가 공개시스템(공공데이터포털)');
+    (items.length > 200 ? `\n…외 ${items.length - 200}건 (단지명·동으로 좁혀서 다시 조회하세요)` : '') + '\n\n출처: 국토교통부 실거래가 공개시스템(공공데이터포털)');
 }
 
 /* ===================== 브이월드: 주소 → PNU ===================== */
+
+/** 브이월드 호출: https가 막히면 http로 한 번 더 시도 */
+async function vworldJSON(pathAndQuery) {
+  const errs = [];
+  for (const proto of ['https', 'http']) {
+    try {
+      const r = await fetch(`${proto}://api.vworld.kr${pathAndQuery}`, { headers: { 'user-agent': 'Mozilla/5.0 (my-mcp)', referer: 'https://ys00402.github.io/' } });
+      const body = await r.text();
+      if (!r.ok) { errs.push(`${proto} ${r.status}`); continue; }
+      try { return JSON.parse(body); } catch { errs.push(`${proto} JSON 아님: ${body.slice(0, 120)}`); }
+    } catch (e) { errs.push(`${proto} ${e.message}`); }
+  }
+  throw new UserError(`브이월드 접속 실패 (${errs.join(' / ')}). 브이월드가 해외(Cloudflare) 서버 접속을 막는 것으로 보여요.`);
+}
 
 function vworldParams(env) {
   const key = need(env, 'VWORLD_KEY', '브이월드');
@@ -197,8 +236,7 @@ function vworldParams(env) {
 async function addressToPnu(env, 주소) {
   if (!주소) throw new UserError('주소(지번 주소 권장, 예: 서울 강남구 대치동 316)를 넣어 주세요.');
   const tryOne = async (category) => {
-    const url = `https://api.vworld.kr/req/search?service=search&request=search&version=2.0&size=5&type=address&category=${category}&format=json&query=${encodeURIComponent(주소)}&${vworldParams(env)}`;
-    const d = await getJSON(url);
+    const d = await vworldJSON(`/req/search?service=search&request=search&version=2.0&size=5&type=address&category=${category}&format=json&query=${encodeURIComponent(주소)}&${vworldParams(env)}`);
     const st = d?.response?.status;
     if (st === 'ERROR') throw new UserError(`브이월드 오류: ${d.response.error?.text || JSON.stringify(d.response.error)}`);
     return asArray(d?.response?.result?.items);
@@ -228,8 +266,8 @@ async function buildingRegister(env, args) {
   const p = splitPnu(pnu);
   const op = args.종류 === '총괄' ? 'getBrRecapTitleInfo' : 'getBrTitleInfo';
   const url = `https://apis.data.go.kr/1613000/BldRgstHubService/${op}?serviceKey=${encodeURIComponent(key)}` +
-    `&sigunguCd=${p.sigunguCd}&bjdongCd=${p.bjdongCd}&platGbCd=${p.platGbCd}&bun=${p.bun}&ji=${p.ji}&numOfRows=50&pageNo=1`;
-  const { items, total } = xmlItems(await getText(url));
+    `&sigunguCd=${p.sigunguCd}&bjdongCd=${p.bjdongCd}&platGbCd=${p.platGbCd}&bun=${p.bun}&ji=${p.ji}&numOfRows=50&pageNo=1&_type=json`;
+  const { items, total } = parseDataGoKr(await getText(url));
   if (!items.length) return `${주소 || pnu} — 건축물대장(${op === 'getBrTitleInfo' ? '표제부' : '총괄표제부'}) 정보가 없어요.`;
   const F = [
     ['bldNm', '건물명'], ['dongNm', '동'], ['mainPurpsCdNm', '주용도'], ['strctCdNm', '구조'],
@@ -245,10 +283,26 @@ async function buildingRegister(env, args) {
 
 /* ===================== 브이월드: 토지이용계획 · 공시지가 ===================== */
 
+/** 같은 데이터를 공공데이터포털(NSDI) → 브이월드 순서로 시도 */
+async function nsdiOrVworld(env, nsdiPath, vworldOp, query) {
+  const errs = [];
+  if (env.DATA_GO_KR_KEY) {
+    try {
+      const body = await getText(`https://apis.data.go.kr/1611000/nsdi/${nsdiPath}?serviceKey=${encodeURIComponent(env.DATA_GO_KR_KEY)}&${query}`);
+      if (body.trim().startsWith('{')) return JSON.parse(body);
+      errs.push('공공데이터포털: ' + (body.match(/<returnAuthMsg>([^<]*)/)?.[1] || body.slice(0, 120)));
+    } catch (e) { errs.push('공공데이터포털: ' + e.message); }
+  }
+  if (env.VWORLD_KEY) {
+    try { return await vworldJSON(`/ned/data/${vworldOp}?${query}&${vworldParams(env)}`); }
+    catch (e) { errs.push(e.message); }
+  }
+  throw new UserError(errs.join('\n') + '\n→ 공공데이터포털에서 "국토교통부_토지이용규제정보서비스", "국토교통부_개별공시지가정보서비스"를 활용신청하면 브이월드 없이도 조회돼요.');
+}
+
 async function landUse(env, args) {
   const { pnu, 주소 } = await resolvePnu(env, args);
-  const url = `https://api.vworld.kr/ned/data/getLandUseAttr?pnu=${pnu}&format=json&numOfRows=100&pageNo=1&${vworldParams(env)}`;
-  const d = await getJSON(url);
+  const d = await nsdiOrVworld(env, 'LandUseService/attr/getLandUseAttr', 'getLandUseAttr', `pnu=${pnu}&format=json&numOfRows=100&pageNo=1`);
   const rows = asArray(d?.landUses?.field);
   if (!rows.length) return `${주소 || pnu} — 토지이용계획 정보가 없어요. 원문: ${JSON.stringify(d).slice(0, 400)}`;
   const seen = new Set();
@@ -265,8 +319,7 @@ async function landUse(env, args) {
 async function landPrice(env, args) {
   const { pnu, 주소 } = await resolvePnu(env, args);
   const year = args.기준년도 ? `&stdrYear=${pad(args.기준년도, 4)}` : '';
-  const url = `https://api.vworld.kr/ned/data/getIndvdLandPriceAttr?pnu=${pnu}${year}&format=json&numOfRows=20&pageNo=1&${vworldParams(env)}`;
-  const d = await getJSON(url);
+  const d = await nsdiOrVworld(env, 'IndvdLandPriceService/attr/getIndvdLandPriceAttr', 'getIndvdLandPriceAttr', `pnu=${pnu}${year}&format=json&numOfRows=20&pageNo=1`);
   const rows = asArray(d?.indvdLandPrices?.field);
   if (!rows.length) return `${주소 || pnu} — 개별공시지가 정보가 없어요. 원문: ${JSON.stringify(d).slice(0, 400)}`;
   rows.sort((a, b) => Number(b.stdrYear) - Number(a.stdrYear));
