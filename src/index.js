@@ -395,12 +395,21 @@ export default {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
 
     if (url.pathname === '/' || url.pathname === '') {
-      return new Response('my-mcp 서버가 켜져 있어요. 접속 주소는 /mcp/<비밀주소> 입니다.', { headers: { 'content-type': 'text/plain; charset=utf-8' } });
+      // 값 자체는 보여주지 않고, 등록 여부와 길이만 보여줌 (설정 점검용)
+      const st = k => (env[k] ? `등록됨 (${String(env[k]).length}자)` : '없음');
+      const sec = env.MCP_PATH_SECRET ? String(env.MCP_PATH_SECRET) : '';
+      const note = sec && sec.trim() !== sec ? ' ⚠️ 앞뒤에 공백이 있어요' : '';
+      return new Response(
+        'my-mcp 서버가 켜져 있어요. 접속 주소는 /mcp/<비밀주소> 입니다.\n\n' +
+        `MCP_PATH_SECRET: ${st('MCP_PATH_SECRET')}${note}\n` +
+        `LAW_OC: ${st('LAW_OC')}\nDATA_GO_KR_KEY: ${st('DATA_GO_KR_KEY')}\nVWORLD_KEY: ${st('VWORLD_KEY')}\n`,
+        { headers: { 'content-type': 'text/plain; charset=utf-8' } });
     }
 
     const m = url.pathname.match(/^\/mcp\/([^/]+)\/?$/);
     if (!m) return new Response('Not found', { status: 404 });
-    if (!env.MCP_PATH_SECRET || m[1] !== env.MCP_PATH_SECRET) return new Response('Not found', { status: 404 });
+    const secret = String(env.MCP_PATH_SECRET || '').trim();
+    if (!secret || decodeURIComponent(m[1]).trim() !== secret) return new Response('Not found', { status: 404 });
 
     if (request.method === 'GET' || request.method === 'DELETE') {
       return new Response('Method Not Allowed', { status: 405, headers: { allow: 'POST', ...CORS } });
