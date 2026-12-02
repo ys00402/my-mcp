@@ -1,0 +1,423 @@
+/**
+ * my-mcp — 윤성님 개인 MCP 서버 (Cloudflare Workers)
+ *
+ * 클로드 ⇄ 이 서버 ⇄ 법제처 Open API / 공공데이터포털 / 브이월드
+ *
+ * 접속 주소:  https://<워커주소>/mcp/<MCP_PATH_SECRET>
+ * 필요한 비밀값(Secrets, Cloudflare 대시보드에서 등록):
+ *   MCP_PATH_SECRET  주소에 넣는 비밀 문자열 (아무도 모르게 길고 랜덤하게)
+ *   LAW_OC           법제처 Open API OC (open.law.go.kr 가입 이메일의 @ 앞부분)
+ *   DATA_GO_KR_KEY   공공데이터포털 일반 인증키 (Decoding 키)
+ *   VWORLD_KEY       브이월드 인증키
+ *   VWORLD_DOMAIN    (선택) 브이월드 키 발급 때 등록한 서비스 URL
+ */
+
+const SERVER_INFO = { name: 'my-mcp', version: '0.1.0' };
+const MAX_TEXT = 20000;
+
+/* ===================== 공용 도우미 ===================== */
+
+function cut(text, n = MAX_TEXT) {
+  text = String(text ?? '');
+  return text.length > n ? text.slice(0, n) + `\n…(이하 ${text.length - n}자 생략)` : text;
+}
+
+function need(env, name, label) {
+  if (!env[name]) throw new UserError(`${label} 키(${name})가 서버에 등록되지 않았어요. Cloudflare 대시보드 → Settings → Variables and Secrets에서 등록해 주세요.`);
+  return env[name];
+}
+
+class UserError extends Error {}
+
+async function getText(url, init) {
+  const r = await fetch(url, { ...init, headers: { 'user-agent': 'my-mcp/0.1', ...(init?.headers || {}) } });
+  const body = await r.text();
+  if (!r.ok) throw new UserError(`외부 API 오류 ${r.status}: ${body.slice(0, 300)}`);
+  return body;
+}
+
+async function getJSON(url) {
+  const body = await getText(url);
+  try { return JSON.parse(body); }
+  catch { throw new UserError(`JSON이 아닌 응답이 왔어요 (키·도메인 등록을 확인해 주세요): ${body.slice(0, 300)}`); }
+}
+
+/** 아주 단순한 XML <item> 파서 (공공데이터포털 응답용) */
+function xmlItems(xml) {
+  const err = xml.match(/<returnAuthMsg>([^<]*)<\/returnAuthMsg>|<resultMsg>([^<]*)<\/resultMsg>/);
+  const code = xml.match(/<resultCode>([^<]*)<\/resultCode>/)?.[1];
+  if (code && !/^0+$/.test(code)) throw new UserError(`공공데이터포털 오류(${code}): ${err?.[1] || err?.[2] || ''}`);
+  if (/SERVICE_KEY_IS_NOT_REGISTERED|SERVICE KEY IS NOT REGISTERED/i.test(xml)) throw new UserError('공공데이터포털 인증키가 이 API에 등록되지 않았어요. 해당 API 활용신청을 확인해 주세요.');
+  const items = [];
+  for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
+    const o = {};
+    for (const f of m[1].matchAll(/<([A-Za-z0-9_]+)>([\s\S]*?)<\/\1>/g)) o[f[1]] = f[2].trim();
+    items.push(o);
+  }
+  const total = Number(xml.match(/<totalCount>(\d+)<\/totalCount>/)?.[1] ?? items.length);
+  return { items, total };
+}
+
+const asArray = v => (v == null ? [] : Array.isArray(v) ? v : [v]);
+const pad = (v, n) => String(v ?? '').replace(/\D/g, '').padStart(n, '0').slice(-n);
+
+/* ===================== 지역코드 (시군구 5자리) ===================== */
+
+const LAWD = {
+  '종로구': '11110', '서울 중구': '11140', '용산구': '11170', '성동구': '11200', '광진구': '11215',
+  '동대문구': '11230', '중랑구': '11260', '성북구': '11290', '강북구': '11305', '도봉구': '11320',
+  '노원구': '11350', '은평구': '11380', '서대문구': '11410', '마포구': '11440', '양천구': '11470',
+  '강서구': '11500', '구로구': '11530', '금천구': '11545', '영등포구': '11560', '동작구': '11590',
+  '관악구': '11620', '서초구': '11650', '강남구': '11680', '송파구': '11710', '강동구': '11740',
+  '안양 만안구': '41171', '안양 동안구': '41173', '군포시': '41410', '의왕시': '41430',
+  '성남 수정구': '41131', '성남 중원구': '41133', '성남 분당구': '41135',
+  '광명시': '41210', '시흥시': '41390', '안산 상록구': '41271', '안산 단원구': '41273',
+};
+
+function lawdCode(input) {
+  const s = String(input || '').trim();
+  if (/^\d{5}$/.test(s)) return s;
+  const key = Object.keys(LAWD).find(k => k === s || k.replace(/\s/g, '') === s.replace(/\s/g, '') || k.endsWith(s) || s.endsWith(k.split(' ').pop()));
+  if (key) return LAWD[key];
+  throw new UserError(`"${s}"의 지역코드를 몰라요. 시군구 5자리 코드(예: 강남구 11680)를 직접 넣거나, 주소로 '주소_PNU조회' 도구를 먼저 써서 앞 5자리를 쓰세요.`);
+}
+
+/* ===================== 법제처 ===================== */
+
+const LAW_BASE = 'https://www.law.go.kr/DRF';
+const LAW_TARGETS = {
+  법령: { target: 'law', root: 'LawSearch', list: 'law', name: '법령명한글', id: '법령일련번호', extra: ['법령구분명', '시행일자', '소관부처명'] },
+  판례: { target: 'prec', root: 'PrecSearch', list: 'prec', name: '사건명', id: '판례일련번호', extra: ['사건번호', '선고일자', '법원명'] },
+  자치법규: { target: 'ordin', root: 'OrdinSearch', list: 'law', name: '자치법규명', id: '자치법규일련번호', extra: ['지자체기관명', '시행일자'] },
+  해석례: { target: 'expc', root: 'Expc', list: 'expc', name: '안건명', id: '법령해석례일련번호', extra: ['안건번호', '회신일자', '회신기관명'] },
+  행정규칙: { target: 'admrul', root: 'AdmRulSearch', list: 'admrul', name: '행정규칙명', id: '행정규칙일련번호', extra: ['소관부처명', '시행일자'] },
+};
+
+async function lawSearch(env, { 종류 = '법령', 검색어, 개수 = 10 }) {
+  const oc = need(env, 'LAW_OC', '법제처');
+  const t = LAW_TARGETS[종류] || LAW_TARGETS['법령'];
+  if (!검색어) throw new UserError('검색어를 넣어 주세요.');
+  const url = `${LAW_BASE}/lawSearch.do?OC=${encodeURIComponent(oc)}&target=${t.target}&type=JSON&display=${Math.min(Number(개수) || 10, 50)}&query=${encodeURIComponent(검색어)}`;
+  const d = await getJSON(url);
+  const root = d[t.root] || Object.values(d)[0] || {};
+  const rows = asArray(root[t.list] || Object.values(root).find(Array.isArray));
+  if (!rows.length) return `"${검색어}"로 찾은 ${종류}가 없어요.`;
+  const lines = rows.map((r, i) => `${i + 1}. ${r[t.name] || '(이름 없음)'}  [일련번호 ${r[t.id] ?? '-'}]` +
+    t.extra.filter(k => r[k]).map(k => ` · ${k} ${r[k]}`).join(''));
+  return `${종류} 검색 "${검색어}" — 총 ${root.totalCnt ?? rows.length}건 중 ${rows.length}건\n` + lines.join('\n') +
+    `\n\n본문은 '법령_본문' 도구에 종류와 일련번호를 넣어 조회하세요.`;
+}
+
+function joCode(조문) {
+  // "제6조" → 000600, "제6조의2" → 000602
+  const m = String(조문 || '').match(/(\d+)\s*조(?:\s*의\s*(\d+))?/);
+  if (!m) return null;
+  return String(m[1]).padStart(4, '0') + String(m[2] || 0).padStart(2, '0');
+}
+
+function flattenArticles(law) {
+  const units = asArray(law?.조문?.조문단위);
+  const out = [];
+  for (const u of units) {
+    if (u.조문여부 && u.조문여부 !== '조문') { if (u.조문내용) out.push(`\n${String(u.조문내용).trim()}`); continue; }
+    let s = String(u.조문내용 || '').trim();
+    for (const h of asArray(u.항)) {
+      if (h.항내용) s += `\n  ${String(h.항내용).trim()}`;
+      for (const ho of asArray(h.호)) {
+        if (ho.호내용) s += `\n    ${String(ho.호내용).trim()}`;
+        for (const mok of asArray(ho.목)) if (mok.목내용) s += `\n      ${String(asArray(mok.목내용).join(' ')).trim()}`;
+      }
+    }
+    out.push(s);
+  }
+  return out.join('\n\n');
+}
+
+async function lawBody(env, { 종류 = '법령', 일련번호, 조문 }) {
+  const oc = need(env, 'LAW_OC', '법제처');
+  const t = LAW_TARGETS[종류] || LAW_TARGETS['법령'];
+  if (!일련번호) throw new UserError('일련번호를 넣어 주세요. 먼저 법령_검색으로 찾을 수 있어요.');
+  const idParam = t.target === 'law' ? 'MST' : 'ID';
+  let url = `${LAW_BASE}/lawService.do?OC=${encodeURIComponent(oc)}&target=${t.target}&type=JSON&${idParam}=${encodeURIComponent(일련번호)}`;
+  const jo = t.target === 'law' ? joCode(조문) : null;
+  if (jo) url += `&JO=${jo}`;
+  const d = await getJSON(url);
+  if (t.target === 'law') {
+    const law = d.법령 || d;
+    const info = law.기본정보 || {};
+    const head = `${info.법령명_한글 || info.법령명한글 || ''} (시행 ${info.시행일자 || '-'}, 공포 ${info.공포일자 || '-'})`;
+    const body = flattenArticles(law);
+    return cut(`${head}\n${'-'.repeat(30)}\n${body || JSON.stringify(law).slice(0, MAX_TEXT)}\n\n출처: 국가법령정보센터 (법적 판단은 원문 확인)`);
+  }
+  // 판례·해석례 등은 주요 항목만 정리
+  const obj = Object.values(d)[0] || d;
+  const pick = ['사건명', '사건번호', '선고일자', '법원명', '판시사항', '판결요지', '참조조문', '안건명', '질의요지', '회답', '이유', '자치법규명', '조문'];
+  const parts = pick.filter(k => obj[k]).map(k => `【${k}】\n${typeof obj[k] === 'string' ? obj[k].replace(/<br\s*\/?>/gi, '\n') : JSON.stringify(obj[k])}`);
+  return cut((parts.length ? parts.join('\n\n') : JSON.stringify(obj)) + '\n\n출처: 국가법령정보센터');
+}
+
+/* ===================== 공공데이터포털: 실거래가 ===================== */
+
+const RTMS = {
+  아파트: 'https://apis.data.go.kr/1613000/RTMSDataSvcAptTrade/getRTMSDataSvcAptTrade',
+  연립다세대: 'https://apis.data.go.kr/1613000/RTMSDataSvcRHTrade/getRTMSDataSvcRHTrade',
+};
+
+async function realTrade(env, { 유형 = '아파트', 지역, 계약년월, 단지명, 동 }) {
+  const key = need(env, 'DATA_GO_KR_KEY', '공공데이터포털');
+  const base = RTMS[유형] || RTMS['아파트'];
+  const code = lawdCode(지역);
+  const ym = pad(계약년월, 6);
+  if (!/^\d{6}$/.test(ym) || ym === '000000') throw new UserError('계약년월은 6자리(예: 202611)로 넣어 주세요.');
+  const url = `${base}?serviceKey=${encodeURIComponent(key)}&LAWD_CD=${code}&DEAL_YMD=${ym}&pageNo=1&numOfRows=1000`;
+  let { items, total } = xmlItems(await getText(url));
+  if (단지명) items = items.filter(i => (i.aptNm || i.mhouseNm || '').includes(단지명));
+  if (동) items = items.filter(i => (i.umdNm || '').includes(동));
+  if (!items.length) return `${지역}(${code}) ${ym} ${유형} 거래가 없어요${단지명 ? ` (단지명 "${단지명}")` : ''}.`;
+  items.sort((a, b) => (Number(b.dealDay) || 0) - (Number(a.dealDay) || 0));
+  const rows = items.slice(0, 80).map(i => {
+    const name = i.aptNm || i.mhouseNm || '-';
+    const amt = (i.dealAmount || '').replace(/,/g, '').trim();
+    const eok = amt ? `${(Number(amt) / 10000).toFixed(2)}억` : '-';
+    return `${i.dealYear}.${pad(i.dealMonth, 2)}.${pad(i.dealDay, 2)} | ${i.umdNm || ''} ${i.jibun || ''} | ${name} | ${i.excluUseAr || '-'}㎡ | ${i.floor || '-'}층 | ${eok}` +
+      (i.cdealType ? ' | 해제' : '') + (i.dealingGbn ? ` | ${i.dealingGbn}` : '');
+  });
+  return cut(`${유형} 매매 실거래 — ${지역}(${code}) ${ym}, 전체 ${total}건 중 조건에 맞는 ${items.length}건\n` +
+    `계약일 | 동·지번 | 단지 | 전용면적 | 층 | 거래금액\n` + rows.join('\n') +
+    (items.length > 80 ? `\n…외 ${items.length - 80}건` : '') + '\n\n출처: 국토교통부 실거래가 공개시스템(공공데이터포털)');
+}
+
+/* ===================== 브이월드: 주소 → PNU ===================== */
+
+function vworldParams(env) {
+  const key = need(env, 'VWORLD_KEY', '브이월드');
+  return `key=${encodeURIComponent(key)}` + (env.VWORLD_DOMAIN ? `&domain=${encodeURIComponent(env.VWORLD_DOMAIN)}` : '');
+}
+
+async function addressToPnu(env, 주소) {
+  if (!주소) throw new UserError('주소(지번 주소 권장, 예: 서울 강남구 대치동 316)를 넣어 주세요.');
+  const tryOne = async (category) => {
+    const url = `https://api.vworld.kr/req/search?service=search&request=search&version=2.0&size=5&type=address&category=${category}&format=json&query=${encodeURIComponent(주소)}&${vworldParams(env)}`;
+    const d = await getJSON(url);
+    const st = d?.response?.status;
+    if (st === 'ERROR') throw new UserError(`브이월드 오류: ${d.response.error?.text || JSON.stringify(d.response.error)}`);
+    return asArray(d?.response?.result?.items);
+  };
+  let items = await tryOne('parcel');
+  if (!items.length) items = await tryOne('road');
+  const found = items.map(i => ({ pnu: String(i.id || ''), 주소: i.address?.parcel || i.address?.road || i.title || '' }))
+    .filter(i => /^\d{19}$/.test(i.pnu));
+  if (!found.length) throw new UserError(`"${주소}"의 필지(PNU)를 찾지 못했어요. 지번 주소로 다시 넣어 보세요.`);
+  return found;
+}
+
+function splitPnu(pnu) {
+  return { sigunguCd: pnu.slice(0, 5), bjdongCd: pnu.slice(5, 10), platGbCd: pnu[10] === '2' ? '1' : '0', bun: pnu.slice(11, 15), ji: pnu.slice(15, 19) };
+}
+
+async function resolvePnu(env, { 주소, PNU }) {
+  if (PNU && /^\d{19}$/.test(String(PNU))) return { pnu: String(PNU), 주소: 주소 || '' };
+  return (await addressToPnu(env, 주소))[0];
+}
+
+/* ===================== 공공데이터포털: 건축물대장 ===================== */
+
+async function buildingRegister(env, args) {
+  const key = need(env, 'DATA_GO_KR_KEY', '공공데이터포털');
+  const { pnu, 주소 } = await resolvePnu(env, args);
+  const p = splitPnu(pnu);
+  const op = args.종류 === '총괄' ? 'getBrRecapTitleInfo' : 'getBrTitleInfo';
+  const url = `https://apis.data.go.kr/1613000/BldRgstHubService/${op}?serviceKey=${encodeURIComponent(key)}` +
+    `&sigunguCd=${p.sigunguCd}&bjdongCd=${p.bjdongCd}&platGbCd=${p.platGbCd}&bun=${p.bun}&ji=${p.ji}&numOfRows=50&pageNo=1`;
+  const { items, total } = xmlItems(await getText(url));
+  if (!items.length) return `${주소 || pnu} — 건축물대장(${op === 'getBrTitleInfo' ? '표제부' : '총괄표제부'}) 정보가 없어요.`;
+  const F = [
+    ['bldNm', '건물명'], ['dongNm', '동'], ['mainPurpsCdNm', '주용도'], ['strctCdNm', '구조'],
+    ['platArea', '대지면적㎡'], ['archArea', '건축면적㎡'], ['totArea', '연면적㎡'], ['bcRat', '건폐율%'], ['vlRat', '용적률%'],
+    ['grndFlrCnt', '지상층'], ['ugrndFlrCnt', '지하층'], ['hhldCnt', '세대수'], ['fmlyCnt', '가구수'], ['hoCnt', '호수'],
+    ['useAprDay', '사용승인일'], ['heit', '높이m'], ['rideUseElvtCnt', '승용승강기'], ['totPkngCnt', '총주차'],
+  ];
+  const blocks = items.slice(0, 20).map((it, i) => `■ ${i + 1}. ${it.newPlatPlc || it.platPlc || ''}\n` +
+    F.filter(([k]) => it[k] && it[k] !== '0' && it[k] !== ' ').map(([k, l]) => `  ${l}: ${it[k]}`).join('\n'));
+  return cut(`건축물대장 ${op === 'getBrTitleInfo' ? '표제부' : '총괄표제부'} — ${주소 || ''} (PNU ${pnu}), ${total}건\n\n` + blocks.join('\n\n') +
+    '\n\n출처: 국토교통부 건축HUB(공공데이터포털)');
+}
+
+/* ===================== 브이월드: 토지이용계획 · 공시지가 ===================== */
+
+async function landUse(env, args) {
+  const { pnu, 주소 } = await resolvePnu(env, args);
+  const url = `https://api.vworld.kr/ned/data/getLandUseAttr?pnu=${pnu}&format=json&numOfRows=100&pageNo=1&${vworldParams(env)}`;
+  const d = await getJSON(url);
+  const rows = asArray(d?.landUses?.field);
+  if (!rows.length) return `${주소 || pnu} — 토지이용계획 정보가 없어요. 원문: ${JSON.stringify(d).slice(0, 400)}`;
+  const seen = new Set();
+  const lines = rows.map(r => {
+    const nm = r.prposAreaDstrcCodeNm || r.prposAreaDstrcNm || '';
+    const cf = r.cnflcAtNm || r.cnflcAt || '';
+    const k = nm + cf; if (seen.has(k)) return null; seen.add(k);
+    return `• ${nm}${cf ? ` (${cf})` : ''}`;
+  }).filter(Boolean);
+  return cut(`토지이용계획 — ${주소 || ''} (PNU ${pnu})\n` + lines.join('\n') +
+    '\n\n출처: 국토교통부 토지이용규제정보(브이월드). 지구단위계획 세부 내용은 토지이음(eum.go.kr)에서 확인하세요.');
+}
+
+async function landPrice(env, args) {
+  const { pnu, 주소 } = await resolvePnu(env, args);
+  const year = args.기준년도 ? `&stdrYear=${pad(args.기준년도, 4)}` : '';
+  const url = `https://api.vworld.kr/ned/data/getIndvdLandPriceAttr?pnu=${pnu}${year}&format=json&numOfRows=20&pageNo=1&${vworldParams(env)}`;
+  const d = await getJSON(url);
+  const rows = asArray(d?.indvdLandPrices?.field);
+  if (!rows.length) return `${주소 || pnu} — 개별공시지가 정보가 없어요. 원문: ${JSON.stringify(d).slice(0, 400)}`;
+  rows.sort((a, b) => Number(b.stdrYear) - Number(a.stdrYear));
+  const lines = rows.map(r => `${r.stdrYear}년 ${r.stdrMt || ''}월 기준: ${Number(r.pblntfPclnd || 0).toLocaleString('ko-KR')}원/㎡`);
+  return cut(`개별공시지가 — ${주소 || ''} (PNU ${pnu})\n` + lines.join('\n') + '\n\n출처: 국토교통부 개별공시지가(브이월드)');
+}
+
+/* ===================== 도구 목록 ===================== */
+
+const 주소입력 = {
+  주소: { type: 'string', description: '지번 주소 권장 (예: 서울 강남구 대치동 316). PNU를 알면 생략 가능' },
+  PNU: { type: 'string', description: '필지고유번호 19자리 (선택)' },
+};
+
+const TOOLS = [
+  {
+    name: '법령_검색',
+    description: '법제처 국가법령정보에서 법령·판례·자치법규(조례)·법령해석례·행정규칙을 검색합니다. 결과의 일련번호로 법령_본문을 조회하세요.',
+    inputSchema: { type: 'object', properties: {
+      검색어: { type: 'string', description: '예: 도시 및 주거환경정비법, 조합설립 동의, 서울특별시 도시정비조례' },
+      종류: { type: 'string', enum: Object.keys(LAW_TARGETS), description: '기본값 법령' },
+      개수: { type: 'number', description: '최대 50, 기본 10' },
+    }, required: ['검색어'] },
+    run: lawSearch,
+  },
+  {
+    name: '법령_본문',
+    description: '법령 전문 또는 특정 조문, 판례·해석례·자치법규 본문을 조회합니다. 법령은 조문(예: 제35조)을 지정하면 그 조만 가져옵니다.',
+    inputSchema: { type: 'object', properties: {
+      종류: { type: 'string', enum: Object.keys(LAW_TARGETS), description: '기본값 법령' },
+      일련번호: { type: 'string', description: '법령_검색 결과의 일련번호 (법령은 법령일련번호/MST)' },
+      조문: { type: 'string', description: '법령만 해당. 예: 제35조, 제6조의2' },
+    }, required: ['일련번호'] },
+    run: lawBody,
+  },
+  {
+    name: '실거래가_조회',
+    description: '국토교통부 아파트·연립다세대 매매 실거래가를 월 단위로 조회합니다.',
+    inputSchema: { type: 'object', properties: {
+      유형: { type: 'string', enum: Object.keys(RTMS), description: '기본값 아파트' },
+      지역: { type: 'string', description: '시군구 이름(예: 강남구, 안양 동안구) 또는 5자리 코드(예: 11680)' },
+      계약년월: { type: 'string', description: '6자리, 예: 202611' },
+      단지명: { type: 'string', description: '(선택) 단지명 일부로 거르기' },
+      동: { type: 'string', description: '(선택) 법정동 이름으로 거르기, 예: 대치동' },
+    }, required: ['지역', '계약년월'] },
+    run: realTrade,
+  },
+  {
+    name: '건축물대장_조회',
+    description: '주소(또는 PNU)로 건축물대장 표제부/총괄표제부를 조회합니다. 용도·구조·연면적·건폐율·용적률·층수·세대수·사용승인일 등.',
+    inputSchema: { type: 'object', properties: {
+      ...주소입력,
+      종류: { type: 'string', enum: ['표제부', '총괄'], description: '기본값 표제부' },
+    } },
+    run: buildingRegister,
+  },
+  {
+    name: '토지이용계획_조회',
+    description: '주소(또는 PNU)로 용도지역·지구·구역 등 토지이용계획(토지이용규제)을 조회합니다.',
+    inputSchema: { type: 'object', properties: { ...주소입력 } },
+    run: landUse,
+  },
+  {
+    name: '공시지가_조회',
+    description: '주소(또는 PNU)로 개별공시지가(원/㎡) 연도별 이력을 조회합니다.',
+    inputSchema: { type: 'object', properties: { ...주소입력, 기준년도: { type: 'string', description: '(선택) 예: 2026' } } },
+    run: landPrice,
+  },
+  {
+    name: '주소_PNU조회',
+    description: '주소를 필지고유번호(PNU 19자리)로 바꿉니다. 앞 5자리는 시군구코드, 다음 5자리는 법정동코드입니다.',
+    inputSchema: { type: 'object', properties: { 주소: { type: 'string' } }, required: ['주소'] },
+    run: async (env, { 주소 }) => (await addressToPnu(env, 주소)).map(i => `${i.주소} → PNU ${i.pnu} (시군구 ${i.pnu.slice(0, 5)}, 법정동 ${i.pnu.slice(5, 10)})`).join('\n'),
+  },
+];
+
+/* ===================== MCP (Streamable HTTP, stateless) ===================== */
+
+const CORS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'POST, GET, OPTIONS',
+  'access-control-allow-headers': 'content-type, accept, mcp-session-id, mcp-protocol-version, authorization',
+  'access-control-expose-headers': 'mcp-session-id',
+};
+
+const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json; charset=utf-8', ...CORS } });
+const rpcResult = (id, result) => ({ jsonrpc: '2.0', id, result });
+const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } });
+
+async function handleRpc(msg, env) {
+  const { id, method, params } = msg || {};
+  if (id === undefined || id === null) return null; // 알림(notification)은 응답 없음
+  switch (method) {
+    case 'initialize':
+      return rpcResult(id, {
+        protocolVersion: params?.protocolVersion || '2025-06-18',
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: SERVER_INFO,
+        instructions: '윤성님 개인 MCP 서버. 법령은 법령_검색 → 법령_본문 순서로, 부동산 정보는 주소로 바로 조회하세요. 결과의 출처를 답변에 밝혀 주세요.',
+      });
+    case 'ping':
+      return rpcResult(id, {});
+    case 'tools/list':
+      return rpcResult(id, { tools: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) });
+    case 'tools/call': {
+      const tool = TOOLS.find(t => t.name === params?.name);
+      if (!tool) return rpcError(id, -32602, `없는 도구: ${params?.name}`);
+      try {
+        const text = await tool.run(env, params?.arguments || {});
+        return rpcResult(id, { content: [{ type: 'text', text: cut(text) }] });
+      } catch (e) {
+        const msgText = e instanceof UserError ? e.message : `서버 내부 오류: ${e?.message || e}`;
+        return rpcResult(id, { content: [{ type: 'text', text: msgText }], isError: true });
+      }
+    }
+    case 'resources/list': return rpcResult(id, { resources: [] });
+    case 'prompts/list': return rpcResult(id, { prompts: [] });
+    default:
+      return rpcError(id, -32601, `지원하지 않는 메서드: ${method}`);
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+
+    if (url.pathname === '/' || url.pathname === '') {
+      return new Response('my-mcp 서버가 켜져 있어요. 접속 주소는 /mcp/<비밀주소> 입니다.', { headers: { 'content-type': 'text/plain; charset=utf-8' } });
+    }
+
+    const m = url.pathname.match(/^\/mcp\/([^/]+)\/?$/);
+    if (!m) return new Response('Not found', { status: 404 });
+    if (!env.MCP_PATH_SECRET || m[1] !== env.MCP_PATH_SECRET) return new Response('Not found', { status: 404 });
+
+    if (request.method === 'GET' || request.method === 'DELETE') {
+      return new Response('Method Not Allowed', { status: 405, headers: { allow: 'POST', ...CORS } });
+    }
+    if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405, headers: CORS });
+
+    let body;
+    try { body = await request.json(); } catch { return json(rpcError(null, -32700, 'JSON 파싱 오류'), 400); }
+
+    if (Array.isArray(body)) {
+      const out = (await Promise.all(body.map(b => handleRpc(b, env)))).filter(Boolean);
+      return out.length ? json(out) : new Response(null, { status: 202, headers: CORS });
+    }
+    const res = await handleRpc(body, env);
+    return res ? json(res) : new Response(null, { status: 202, headers: CORS });
+  },
+};
+
+// 테스트용 내보내기
+export const _internal = { xmlItems, joCode, lawdCode, splitPnu, flattenArticles, TOOLS, handleRpc };

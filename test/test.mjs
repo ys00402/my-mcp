@@ -1,0 +1,51 @@
+// 외부 API를 흉내 내서 MCP 프로토콜과 파싱을 점검하는 간단한 테스트
+import worker, { _internal } from '../src/index.js';
+import assert from 'node:assert/strict';
+
+const env = { MCP_PATH_SECRET: 's3cret', LAW_OC: 'test', DATA_GO_KR_KEY: 'k+/=', VWORLD_KEY: 'vk' };
+const calls = [];
+globalThis.fetch = async (url) => {
+  url = String(url); calls.push(url);
+  const ok = (b, type='application/json') => new Response(typeof b === 'string' ? b : JSON.stringify(b), { headers: { 'content-type': type } });
+  if (url.includes('lawSearch.do')) return ok({ LawSearch: { totalCnt: '1', law: { 법령명한글: '도시 및 주거환경정비법', 법령일련번호: '270000', 시행일자: '20260101', 법령구분명: '법률' } } });
+  if (url.includes('lawService.do')) return ok({ 법령: { 기본정보: { 법령명_한글: '도시 및 주거환경정비법', 시행일자: '20260101' }, 조문: { 조문단위: [{ 조문여부: '조문', 조문내용: '제35조(조합설립인가 등)', 항: [{ 항내용: '① 시장·군수등…', 호: [{ 호내용: '1. 정관' }] }] }] } } });
+  if (url.includes('RTMSDataSvcAptTrade')) return ok(`<response><header><resultCode>000</resultCode><resultMsg>OK</resultMsg></header><body><items><item><aptNm>은마</aptNm><dealAmount>  250,000</dealAmount><dealYear>2026</dealYear><dealMonth>11</dealMonth><dealDay>3</dealDay><umdNm>대치동</umdNm><jibun>316</jibun><excluUseAr>84.43</excluUseAr><floor>10</floor></item></items><totalCount>1</totalCount></body></response>`, 'application/xml');
+  if (url.includes('req/search')) return ok({ response: { status: 'OK', result: { items: [{ id: '1168010600103160000', address: { parcel: '서울특별시 강남구 대치동 316' } }] } } });
+  if (url.includes('BldRgstHubService')) return ok(`<response><header><resultCode>00</resultCode></header><body><items><item><bldNm>은마아파트</bldNm><mainPurpsCdNm>공동주택</mainPurpsCdNm><vlRat>204.25</vlRat><grndFlrCnt>14</grndFlrCnt><hhldCnt>4424</hhldCnt><useAprDay>19791206</useAprDay><platPlc>서울특별시 강남구 대치동 316</platPlc></item></items><totalCount>1</totalCount></body></response>`);
+  if (url.includes('getLandUseAttr')) return ok({ landUses: { field: [{ prposAreaDstrcCodeNm: '제3종일반주거지역', cnflcAtNm: '포함' }, { prposAreaDstrcCodeNm: '제3종일반주거지역', cnflcAtNm: '포함' }] } });
+  if (url.includes('getIndvdLandPriceAttr')) return ok({ indvdLandPrices: { field: [{ stdrYear: '2025', stdrMt: '01', pblntfPclnd: '30000000' }, { stdrYear: '2026', stdrMt: '01', pblntfPclnd: '32000000' }] } });
+  return new Response('unexpected', { status: 500 });
+};
+
+const post = async (body, path = '/mcp/s3cret') => worker.fetch(new Request('https://x.dev' + path, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: JSON.stringify(body) }), env);
+const call = async (name, args) => (await (await post({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name, arguments: args } })).json()).result;
+
+// 1) 비밀주소
+assert.equal((await post({ jsonrpc: '2.0', id: 1, method: 'initialize' }, '/mcp/wrong')).status, 404);
+// 2) initialize / notification / tools/list
+const init = await (await post({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } })).json();
+assert.equal(init.result.serverInfo.name, 'my-mcp');
+assert.equal((await post({ jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202);
+const list = await (await post({ jsonrpc: '2.0', id: 2, method: 'tools/list' })).json();
+console.log('도구:', list.result.tools.map(t => t.name).join(', '));
+// 3) 각 도구
+for (const [n, a] of [
+  ['법령_검색', { 검색어: '도시정비법' }],
+  ['법령_본문', { 일련번호: '270000', 조문: '제35조' }],
+  ['실거래가_조회', { 지역: '강남구', 계약년월: '202611' }],
+  ['건축물대장_조회', { 주소: '서울 강남구 대치동 316' }],
+  ['토지이용계획_조회', { 주소: '서울 강남구 대치동 316' }],
+  ['공시지가_조회', { PNU: '1168010600103160000' }],
+  ['주소_PNU조회', { 주소: '대치동 316' }],
+]) {
+  const r = await call(n, a);
+  assert.ok(!r.isError, n + ': ' + r.content[0].text);
+  console.log(`\n### ${n}\n` + r.content[0].text);
+}
+// 4) 오류 처리
+const bad = await call('실거래가_조회', { 지역: '없는구', 계약년월: '202611' });
+assert.ok(bad.isError);
+assert.ok(calls.some(u => u.includes('JO=003500')), '조문코드');
+assert.ok(calls.some(u => u.includes('platGbCd=0&bun=0316&ji=0000')), 'PNU 분해');
+assert.ok(calls.some(u => u.includes('serviceKey=k%2B%2F%3D')), '키 인코딩');
+console.log('\n모든 테스트 통과 ✅');
