@@ -12,7 +12,7 @@
  *   VWORLD_DOMAIN    (선택) 브이월드 키 발급 때 등록한 서비스 URL
  */
 
-const SERVER_INFO = { name: 'my-mcp', version: '0.1.0' };
+const SERVER_INFO = { name: 'my-mcp', version: '0.2.0' };
 const MAX_TEXT = 20000;
 
 /* ===================== 공용 도우미 ===================== */
@@ -79,7 +79,7 @@ function lawdCode(input) {
   if (/^\d{5}$/.test(s)) return s;
   const key = Object.keys(LAWD).find(k => k === s || k.replace(/\s/g, '') === s.replace(/\s/g, '') || k.endsWith(s) || s.endsWith(k.split(' ').pop()));
   if (key) return LAWD[key];
-  throw new UserError(`"${s}"의 지역코드를 몰라요. 시군구 5자리 코드(예: 강남구 11680)를 직접 넣거나, 주소로 '주소_PNU조회' 도구를 먼저 써서 앞 5자리를 쓰세요.`);
+  throw new UserError(`"${s}"의 지역코드를 몰라요. 시군구 5자리 코드(예: 강남구 11680)를 직접 넣거나, 주소로 address_to_pnu 도구를 먼저 써서 앞 5자리를 쓰세요.`);
 }
 
 /* ===================== 법제처 ===================== */
@@ -105,7 +105,7 @@ async function lawSearch(env, { 종류 = '법령', 검색어, 개수 = 10 }) {
   const lines = rows.map((r, i) => `${i + 1}. ${r[t.name] || '(이름 없음)'}  [일련번호 ${r[t.id] ?? '-'}]` +
     t.extra.filter(k => r[k]).map(k => ` · ${k} ${r[k]}`).join(''));
   return `${종류} 검색 "${검색어}" — 총 ${root.totalCnt ?? rows.length}건 중 ${rows.length}건\n` + lines.join('\n') +
-    `\n\n본문은 '법령_본문' 도구에 종류와 일련번호를 넣어 조회하세요.`;
+    `\n\n본문은 law_text 도구에 id(일련번호)와 kind를 넣어 조회하세요.`;
 }
 
 function joCode(조문) {
@@ -136,7 +136,7 @@ function flattenArticles(law) {
 async function lawBody(env, { 종류 = '법령', 일련번호, 조문 }) {
   const oc = need(env, 'LAW_OC', '법제처');
   const t = LAW_TARGETS[종류] || LAW_TARGETS['법령'];
-  if (!일련번호) throw new UserError('일련번호를 넣어 주세요. 먼저 법령_검색으로 찾을 수 있어요.');
+  if (!일련번호) throw new UserError('일련번호를 넣어 주세요. 먼저 law_search로 찾을 수 있어요.');
   const idParam = t.target === 'law' ? 'MST' : 'ID';
   let url = `${LAW_BASE}/lawService.do?OC=${encodeURIComponent(oc)}&target=${t.target}&type=JSON&${idParam}=${encodeURIComponent(일련번호)}`;
   const jo = t.target === 'law' ? joCode(조문) : null;
@@ -275,71 +275,73 @@ async function landPrice(env, args) {
 }
 
 /* ===================== 도구 목록 ===================== */
+// 클로드 규칙: 도구 이름·입력값 이름은 영문/숫자/_/-/. 만 가능 (설명은 한글 OK)
 
-const 주소입력 = {
-  주소: { type: 'string', description: '지번 주소 권장 (예: 서울 강남구 대치동 316). PNU를 알면 생략 가능' },
-  PNU: { type: 'string', description: '필지고유번호 19자리 (선택)' },
+const addressProps = {
+  address: { type: 'string', description: '지번 주소 권장 (예: 서울 강남구 대치동 316). pnu를 알면 생략 가능' },
+  pnu: { type: 'string', description: '필지고유번호(PNU) 19자리 (선택)' },
 };
+const toPnuArgs = a => ({ 주소: a.address, PNU: a.pnu });
 
 const TOOLS = [
   {
-    name: '법령_검색',
-    description: '법제처 국가법령정보에서 법령·판례·자치법규(조례)·법령해석례·행정규칙을 검색합니다. 결과의 일련번호로 법령_본문을 조회하세요.',
+    name: 'law_search',
+    description: '[법령 검색] 법제처 국가법령정보에서 법령·판례·자치법규(조례)·법령해석례·행정규칙을 검색합니다. 결과의 일련번호(id)로 law_text를 호출해 본문을 보세요.',
     inputSchema: { type: 'object', properties: {
-      검색어: { type: 'string', description: '예: 도시 및 주거환경정비법, 조합설립 동의, 서울특별시 도시정비조례' },
-      종류: { type: 'string', enum: Object.keys(LAW_TARGETS), description: '기본값 법령' },
-      개수: { type: 'number', description: '최대 50, 기본 10' },
-    }, required: ['검색어'] },
-    run: lawSearch,
+      query: { type: 'string', description: '검색어. 예: 도시 및 주거환경정비법, 서울특별시 도시 및 주거환경정비 조례, 조합설립 동의' },
+      kind: { type: 'string', enum: Object.keys(LAW_TARGETS), description: '종류 (기본값 법령)' },
+      count: { type: 'number', description: '결과 개수 (최대 50, 기본 10)' },
+    }, required: ['query'] },
+    run: (env, a) => lawSearch(env, { 종류: a.kind, 검색어: a.query, 개수: a.count }),
   },
   {
-    name: '법령_본문',
-    description: '법령 전문 또는 특정 조문, 판례·해석례·자치법규 본문을 조회합니다. 법령은 조문(예: 제35조)을 지정하면 그 조만 가져옵니다.',
+    name: 'law_text',
+    description: '[법령 본문] 법령 전문 또는 특정 조문, 판례·해석례·자치법규 본문을 조회합니다. 법령은 article(예: 제35조)을 넣으면 그 조만 가져옵니다.',
     inputSchema: { type: 'object', properties: {
-      종류: { type: 'string', enum: Object.keys(LAW_TARGETS), description: '기본값 법령' },
-      일련번호: { type: 'string', description: '법령_검색 결과의 일련번호 (법령은 법령일련번호/MST)' },
-      조문: { type: 'string', description: '법령만 해당. 예: 제35조, 제6조의2' },
-    }, required: ['일련번호'] },
-    run: lawBody,
+      id: { type: 'string', description: 'law_search 결과의 일련번호 (법령은 법령일련번호=MST)' },
+      kind: { type: 'string', enum: Object.keys(LAW_TARGETS), description: '종류 (기본값 법령)' },
+      article: { type: 'string', description: '조문 (법령만). 예: 제35조, 제6조의2' },
+    }, required: ['id'] },
+    run: (env, a) => lawBody(env, { 종류: a.kind, 일련번호: a.id, 조문: a.article }),
   },
   {
-    name: '실거래가_조회',
-    description: '국토교통부 아파트·연립다세대 매매 실거래가를 월 단위로 조회합니다.',
+    name: 'apt_trade',
+    description: '[실거래가] 국토교통부 아파트·연립다세대 매매 실거래가를 월 단위로 조회합니다.',
     inputSchema: { type: 'object', properties: {
-      유형: { type: 'string', enum: Object.keys(RTMS), description: '기본값 아파트' },
-      지역: { type: 'string', description: '시군구 이름(예: 강남구, 안양 동안구) 또는 5자리 코드(예: 11680)' },
-      계약년월: { type: 'string', description: '6자리, 예: 202611' },
-      단지명: { type: 'string', description: '(선택) 단지명 일부로 거르기' },
-      동: { type: 'string', description: '(선택) 법정동 이름으로 거르기, 예: 대치동' },
-    }, required: ['지역', '계약년월'] },
-    run: realTrade,
+      region: { type: 'string', description: '시군구 이름(예: 강남구, 안양 동안구) 또는 5자리 코드(예: 11680)' },
+      deal_ymd: { type: 'string', description: '계약년월 6자리. 예: 202611' },
+      house_type: { type: 'string', enum: Object.keys(RTMS), description: '주택 유형 (기본값 아파트)' },
+      complex: { type: 'string', description: '(선택) 단지명 일부로 거르기' },
+      dong: { type: 'string', description: '(선택) 법정동 이름으로 거르기. 예: 대치동' },
+    }, required: ['region', 'deal_ymd'] },
+    run: (env, a) => realTrade(env, { 유형: a.house_type, 지역: a.region, 계약년월: a.deal_ymd, 단지명: a.complex, 동: a.dong }),
   },
   {
-    name: '건축물대장_조회',
-    description: '주소(또는 PNU)로 건축물대장 표제부/총괄표제부를 조회합니다. 용도·구조·연면적·건폐율·용적률·층수·세대수·사용승인일 등.',
+    name: 'building_register',
+    description: '[건축물대장] 주소(또는 PNU)로 건축물대장 표제부/총괄표제부를 조회합니다. 용도·구조·연면적·건폐율·용적률·층수·세대수·사용승인일 등.',
     inputSchema: { type: 'object', properties: {
-      ...주소입력,
-      종류: { type: 'string', enum: ['표제부', '총괄'], description: '기본값 표제부' },
+      ...addressProps,
+      sheet: { type: 'string', enum: ['표제부', '총괄'], description: '대장 종류 (기본값 표제부)' },
     } },
-    run: buildingRegister,
+    run: (env, a) => buildingRegister(env, { ...toPnuArgs(a), 종류: a.sheet }),
   },
   {
-    name: '토지이용계획_조회',
-    description: '주소(또는 PNU)로 용도지역·지구·구역 등 토지이용계획(토지이용규제)을 조회합니다.',
-    inputSchema: { type: 'object', properties: { ...주소입력 } },
-    run: landUse,
+    name: 'land_use_plan',
+    description: '[토지이용계획] 주소(또는 PNU)로 용도지역·지구·구역 등 토지이용계획을 조회합니다.',
+    inputSchema: { type: 'object', properties: { ...addressProps } },
+    run: (env, a) => landUse(env, toPnuArgs(a)),
   },
   {
-    name: '공시지가_조회',
-    description: '주소(또는 PNU)로 개별공시지가(원/㎡) 연도별 이력을 조회합니다.',
-    inputSchema: { type: 'object', properties: { ...주소입력, 기준년도: { type: 'string', description: '(선택) 예: 2026' } } },
-    run: landPrice,
+    name: 'land_price',
+    description: '[공시지가] 주소(또는 PNU)로 개별공시지가(원/㎡) 연도별 이력을 조회합니다.',
+    inputSchema: { type: 'object', properties: { ...addressProps, year: { type: 'string', description: '(선택) 기준년도. 예: 2026' } } },
+    run: (env, a) => landPrice(env, { ...toPnuArgs(a), 기준년도: a.year }),
   },
   {
-    name: '주소_PNU조회',
-    description: '주소를 필지고유번호(PNU 19자리)로 바꿉니다. 앞 5자리는 시군구코드, 다음 5자리는 법정동코드입니다.',
-    inputSchema: { type: 'object', properties: { 주소: { type: 'string' } }, required: ['주소'] },
-    run: async (env, { 주소 }) => (await addressToPnu(env, 주소)).map(i => `${i.주소} → PNU ${i.pnu} (시군구 ${i.pnu.slice(0, 5)}, 법정동 ${i.pnu.slice(5, 10)})`).join('\n'),
+    name: 'address_to_pnu',
+    description: '[주소→PNU] 주소를 필지고유번호(PNU 19자리)로 바꿉니다. 앞 5자리는 시군구코드, 다음 5자리는 법정동코드입니다.',
+    inputSchema: { type: 'object', properties: { address: { type: 'string', description: '주소. 예: 서울 강남구 대치동 316' } }, required: ['address'] },
+    run: async (env, a) => (await addressToPnu(env, a.address)).map(i => `${i.주소} → PNU ${i.pnu} (시군구 ${i.pnu.slice(0, 5)}, 법정동 ${i.pnu.slice(5, 10)})`).join('\n'),
   },
 ];
 
@@ -365,7 +367,7 @@ async function handleRpc(msg, env) {
         protocolVersion: params?.protocolVersion || '2025-06-18',
         capabilities: { tools: { listChanged: false } },
         serverInfo: SERVER_INFO,
-        instructions: '윤성님 개인 MCP 서버. 법령은 법령_검색 → 법령_본문 순서로, 부동산 정보는 주소로 바로 조회하세요. 결과의 출처를 답변에 밝혀 주세요.',
+        instructions: '윤성님 개인 MCP 서버. 법령은 law_search → law_text 순서로, 부동산 정보(apt_trade, building_register, land_use_plan, land_price)는 주소로 바로 조회하세요. 결과의 출처를 답변에 밝혀 주세요.',
       });
     case 'ping':
       return rpcResult(id, {});

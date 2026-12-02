@@ -12,13 +12,13 @@
 
 | 도구 | 하는 일 | 필요한 키 |
 | --- | --- | --- |
-| 법령_검색 | 법령·판례·자치법규·해석례·행정규칙 검색 | LAW_OC |
-| 법령_본문 | 법령 전문/특정 조문, 판례·해석례 본문 | LAW_OC |
-| 실거래가_조회 | 아파트·연립다세대 매매 실거래가 (월 단위) | DATA_GO_KR_KEY |
-| 건축물대장_조회 | 주소로 표제부/총괄표제부 | DATA_GO_KR_KEY, VWORLD_KEY |
-| 토지이용계획_조회 | 주소로 용도지역·지구·구역 | VWORLD_KEY |
-| 공시지가_조회 | 주소로 개별공시지가 이력 | VWORLD_KEY |
-| 주소_PNU조회 | 주소 → PNU(필지고유번호) | VWORLD_KEY |
+| law_search | 법령·판례·자치법규·해석례·행정규칙 검색 | LAW_OC |
+| law_text | 법령 전문/특정 조문, 판례·해석례 본문 | LAW_OC |
+| apt_trade | 아파트·연립다세대 매매 실거래가 (월 단위) | DATA_GO_KR_KEY |
+| building_register | 주소로 표제부/총괄표제부 | DATA_GO_KR_KEY, VWORLD_KEY |
+| land_use_plan | 주소로 용도지역·지구·구역 | VWORLD_KEY |
+| land_price | 주소로 개별공시지가 이력 | VWORLD_KEY |
+| address_to_pnu | 주소 → PNU(필지고유번호) | VWORLD_KEY |
 
 ## 비밀값 (Cloudflare → Workers → my-mcp → Settings → Variables and Secrets)
 

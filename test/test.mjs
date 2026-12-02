@@ -29,21 +29,26 @@ assert.equal((await post({ jsonrpc: '2.0', method: 'notifications/initialized' }
 const list = await (await post({ jsonrpc: '2.0', id: 2, method: 'tools/list' })).json();
 console.log('도구:', list.result.tools.map(t => t.name).join(', '));
 // 3) 각 도구
+// 클로드 규칙 검사: 도구 이름/입력값 이름은 영문·숫자·_.- 만
+for (const t of list.result.tools) {
+  assert.match(t.name, /^[a-zA-Z0-9_-]{1,64}$/, '도구 이름: ' + t.name);
+  for (const k of Object.keys(t.inputSchema.properties || {})) assert.match(k, /^[a-zA-Z0-9_.-]{1,64}$/, `${t.name} 입력값: ${k}`);
+}
 for (const [n, a] of [
-  ['법령_검색', { 검색어: '도시정비법' }],
-  ['법령_본문', { 일련번호: '270000', 조문: '제35조' }],
-  ['실거래가_조회', { 지역: '강남구', 계약년월: '202611' }],
-  ['건축물대장_조회', { 주소: '서울 강남구 대치동 316' }],
-  ['토지이용계획_조회', { 주소: '서울 강남구 대치동 316' }],
-  ['공시지가_조회', { PNU: '1168010600103160000' }],
-  ['주소_PNU조회', { 주소: '대치동 316' }],
+  ['law_search', { query: '도시정비법' }],
+  ['law_text', { id: '270000', article: '제35조' }],
+  ['apt_trade', { region: '강남구', deal_ymd: '202611' }],
+  ['building_register', { address: '서울 강남구 대치동 316' }],
+  ['land_use_plan', { address: '서울 강남구 대치동 316' }],
+  ['land_price', { pnu: '1168010600103160000' }],
+  ['address_to_pnu', { address: '대치동 316' }],
 ]) {
   const r = await call(n, a);
   assert.ok(!r.isError, n + ': ' + r.content[0].text);
   console.log(`\n### ${n}\n` + r.content[0].text);
 }
 // 4) 오류 처리
-const bad = await call('실거래가_조회', { 지역: '없는구', 계약년월: '202611' });
+const bad = await call('apt_trade', { region: '없는구', deal_ymd: '202611' });
 assert.ok(bad.isError);
 assert.ok(calls.some(u => u.includes('JO=003500')), '조문코드');
 assert.ok(calls.some(u => u.includes('platGbCd=0&bun=0316&ji=0000')), 'PNU 분해');
