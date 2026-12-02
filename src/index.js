@@ -402,7 +402,7 @@ export default {
       const sec = env.MCP_PATH_SECRET ? String(env.MCP_PATH_SECRET) : '';
       const note = sec && sec.trim() !== sec ? ' ⚠️ 앞뒤에 공백이 있어요' : '';
       return new Response(
-        'my-mcp 서버가 켜져 있어요. 접속 주소는 /mcp/<비밀주소> 입니다.\n\n' +
+        `my-mcp 서버가 켜져 있어요 (버전 ${SERVER_INFO.version}). 접속 주소는 /mcp/<비밀주소> 입니다.\n도구: ${TOOLS.map(t => t.name).join(', ')}\n\n` +
         `MCP_PATH_SECRET: ${st('MCP_PATH_SECRET')}${note}\n` +
         `LAW_OC: ${st('LAW_OC')}\nDATA_GO_KR_KEY: ${st('DATA_GO_KR_KEY')}\nVWORLD_KEY: ${st('VWORLD_KEY')}\n`,
         { headers: { 'content-type': 'text/plain; charset=utf-8' } });
