@@ -225,7 +225,7 @@ async function vworldJSON(pathAndQuery) {
       try { return JSON.parse(body); } catch { errs.push(`${proto} JSON 아님: ${body.slice(0, 120)}`); }
     } catch (e) { errs.push(`${proto} ${e.message}`); }
   }
-  throw new UserError(`브이월드 접속 실패 (${errs.join(' / ')}). 브이월드가 해외(Cloudflare) 서버 접속을 막는 것으로 보여요.`);
+  throw new UserError(`브이월드 접속 실패 (${errs.join(' / ')}). 브이월드가 해외(Cloudflare) 서버 접속을 막고 있어요. 국내 중계 서버를 연결하면 해결돼요.`);
 }
 
 function vworldParams(env) {
@@ -283,21 +283,10 @@ async function buildingRegister(env, args) {
 
 /* ===================== 브이월드: 토지이용계획 · 공시지가 ===================== */
 
-/** 같은 데이터를 공공데이터포털(NSDI) → 브이월드 순서로 시도 */
-async function nsdiOrVworld(env, nsdiPath, vworldOp, query) {
-  const errs = [];
-  if (env.DATA_GO_KR_KEY) {
-    try {
-      const body = await getText(`https://apis.data.go.kr/1611000/nsdi/${nsdiPath}?serviceKey=${encodeURIComponent(env.DATA_GO_KR_KEY)}&${query}`);
-      if (body.trim().startsWith('{')) return JSON.parse(body);
-      errs.push('공공데이터포털: ' + (body.match(/<returnAuthMsg>([^<]*)/)?.[1] || body.slice(0, 120)));
-    } catch (e) { errs.push('공공데이터포털: ' + e.message); }
-  }
-  if (env.VWORLD_KEY) {
-    try { return await vworldJSON(`/ned/data/${vworldOp}?${query}&${vworldParams(env)}`); }
-    catch (e) { errs.push(e.message); }
-  }
-  throw new UserError(errs.join('\n') + '\n→ 공공데이터포털에서 "국토교통부_토지이용규제정보서비스", "국토교통부_개별공시지가정보서비스"를 활용신청하면 브이월드 없이도 조회돼요.');
+/** 브이월드 NED 데이터 API 호출 (공공데이터포털 NSDI 대체 API는 폐기됨) */
+async function nsdiOrVworld(env, _unused, vworldOp, query) {
+  need(env, 'VWORLD_KEY', '브이월드');
+  return vworldJSON(`/ned/data/${vworldOp}?${query}&${vworldParams(env)}`);
 }
 
 async function landUse(env, args) {
