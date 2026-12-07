@@ -326,14 +326,31 @@ const GEMINI_DEFAULT = 'gemini-3.8-flash';
 // 무료 등급에서 쓸 수 있는 모델 (ai.google.dev 가격표 기준, 2026-12 확인)
 const GEMINI_FREE_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
 const GEMINI_FALLBACK = 'gemini-3.5-flash-lite'; // 하루 한도가 넉넉한 쪽
+// 클로드 커넥터는 도구 응답을 약 60초만 기다림 → 그 전에 끊고 알기 쉬운 안내를 돌려줌
+const GEMINI_DEADLINE_MS = 50000;
+// 생각(thinking) 단계가 길면 60초를 넘김. 3.8-flash 기본값은 medium → 기본을 low로 낮춤
+const GEMINI_THINKING_LEVELS = ['minimal', 'low', 'medium', 'high'];
+const GEMINI_THINKING_DEFAULT = 'low';
 
-async function geminiOnce(key, model, body) {
-  const r = await fetch(`${GEMINI_BASE}/${encodeURIComponent(model)}:generateContent`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
-    body: JSON.stringify(body),
-  });
-  const text = await r.text();
+class GeminiTimeout extends Error {}
+
+async function geminiOnce(key, model, body, ms) {
+  if (ms <= 0) throw new GeminiTimeout();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  let r, text;
+  try {
+    r = await fetch(`${GEMINI_BASE}/${encodeURIComponent(model)}:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify(body),
+      signal: ctl.signal,
+    });
+    text = await r.text();
+  } catch (e) {
+    if (ctl.signal.aborted) throw new GeminiTimeout();
+    throw e;
+  } finally { clearTimeout(timer); }
   let d; try { d = JSON.parse(text); } catch { d = null; }
   return { status: r.status, d, text };
 }
@@ -347,7 +364,7 @@ function geminiErrorMessage(status, d, text, model) {
   return `제미나이 API 오류 ${status}: ${msg}`;
 }
 
-async function askGemini(env, { 질문, 지시, 모델, 최대길이 }) {
+async function askGemini(env, { 질문, 지시, 모델, 최대길이, 생각 }) {
   const key = need(env, 'GEMINI_API_KEY', '제미나이');
   if (!질문 || !String(질문).trim()) throw new UserError('제미나이에게 물어볼 질문(question)을 넣어 주세요.');
   const model = String(모델 || env.GEMINI_MODEL || GEMINI_DEFAULT).trim().replace(/^models\//, '');
@@ -356,15 +373,27 @@ async function askGemini(env, { 질문, 지시, 모델, 최대길이 }) {
     generationConfig: { maxOutputTokens: Math.min(Math.max(Number(최대길이) || 4096, 256), 16384) },
   };
   if (지시) body.systemInstruction = { parts: [{ text: String(지시) }] };
+  const level = String(생각 || GEMINI_THINKING_DEFAULT).trim().toLowerCase();
+  if (!GEMINI_THINKING_LEVELS.includes(level)) throw new UserError(`thinking 값은 ${GEMINI_THINKING_LEVELS.join(', ')} 중 하나로 넣어 주세요.`);
+  body.generationConfig.thinkingConfig = { thinkingLevel: level };
 
+  const deadline = Number(env.GEMINI_TIMEOUT_MS) || GEMINI_DEADLINE_MS; // 테스트용으로만 바꿈
+  const started = Date.now();
+  const left = () => deadline - (Date.now() - started);
   let used = model;
-  let res = await geminiOnce(key, model, body);
-  // 기본 모델 한도가 찼으면, 사용자가 모델을 따로 고르지 않은 경우에 한해 flash-lite로 한 번 더 시도
-  let note = '';
-  if (res.status === 429 && !모델 && model !== GEMINI_FALLBACK) {
-    const second = await geminiOnce(key, GEMINI_FALLBACK, body);
-    if (second.status === 200) { note = `\n(참고: ${model} 무료 한도가 차서 ${GEMINI_FALLBACK}로 대신 답했어요.)`; used = GEMINI_FALLBACK; res = second; }
+  let res, note = '';
+  try {
+    res = await geminiOnce(key, model, body, left());
+    // 기본 모델 한도가 찼으면, 사용자가 모델을 따로 고르지 않은 경우에 한해 flash-lite로 한 번 더 시도
+    if (res.status === 429 && !모델 && model !== GEMINI_FALLBACK) {
+      const second = await geminiOnce(key, GEMINI_FALLBACK, body, left());
+      if (second.status === 200) { note = `\n(참고: ${model} 무료 한도가 차서 ${GEMINI_FALLBACK}로 대신 답했어요.)`; used = GEMINI_FALLBACK; res = second; }
+    }
+  } catch (e) {
+    if (e instanceof GeminiTimeout) throw new UserError(`제미나이 답이 ${deadline / 1000}초 안에 오지 않아 중단했어요(클로드는 약 60초까지만 기다려요). 질문을 나눠 보내거나, thinking을 minimal/low로, max_tokens를 줄이거나, model을 ${GEMINI_FALLBACK}로 바꿔 다시 시도해 주세요.`);
+    throw e;
   }
+  const secs = ((Date.now() - started) / 1000).toFixed(1);
   if (res.status !== 200) throw new UserError(geminiErrorMessage(res.status, res.d, res.text, used));
 
   const d = res.d || {};
@@ -375,7 +404,7 @@ async function askGemini(env, { 질문, 지시, 모델, 최대길이 }) {
   const cutNote = cand?.finishReason === 'MAX_TOKENS' ? '\n…(최대 길이에 닿아 답이 잘렸어요. max_tokens를 늘려 다시 물어보세요.)' : '';
   const u = d.usageMetadata;
   const usage = u ? ` · 토큰 입력 ${u.promptTokenCount ?? '-'} / 출력 ${u.candidatesTokenCount ?? '-'}` : '';
-  return cut(`${answer}${cutNote}${note}\n\n— 답변: Google ${used} (Gemini API${usage})`);
+  return cut(`${answer}${cutNote}${note}\n\n— 답변: Google ${used} (Gemini API${usage} · 생각 ${level} · ${secs}초)`);
 }
 
 /* ===================== 구글 제미나이 음성 생성(TTS) ===================== */
@@ -479,12 +508,22 @@ function ttsBody(text, voice, style, legacyVoice = false) {
 }
 
 /** 장면 하나 생성 → { b64, mime } (base64를 풀지 않고 그대로 돌려줌: Workers CPU 절약) */
-async function ttsOnce(env, { text, voice, style, model }) {
+async function ttsOnce(env, { text, voice, style, model, ms = 300000 }) {
   const key = need(env, 'GEMINI_API_KEY', '제미나이');
-  let res = await geminiOnce(key, model, ttsBody(text, voice, style));
+  const started = Date.now();
+  const left = () => ms - (Date.now() - started);
+  try { return await ttsTry(key, { text, voice, style, model }, left); }
+  catch (e) {
+    if (e instanceof GeminiTimeout) throw new UserError(`음성이 ${Math.round(ms / 1000)}초 안에 오지 않아 중단했어요(클로드는 약 60초까지만 기다려요). max_chars를 줄여 장면을 더 잘게 나누거나 delivery="link"로 받아 주세요.`);
+    throw e;
+  }
+}
+
+async function ttsTry(key, { text, voice, style, model }, left) {
+  let res = await geminiOnce(key, model, ttsBody(text, voice, style), left());
   // 문서 예시가 두 가지 형식(voice / prebuiltVoiceConfig.voiceName)이라, 앞의 형식이 거부되면 다른 형식으로 한 번 더
   if (res.status === 400 && /voice/i.test(res.d?.error?.message || res.text) && !/^voice(key)?_/i.test(voice)) {
-    const second = await geminiOnce(key, model, ttsBody(text, voice, style, true));
+    const second = await geminiOnce(key, model, ttsBody(text, voice, style, true), left());
     if (second.status === 200) res = second;
   }
   if (res.status !== 200) {
@@ -573,7 +612,7 @@ async function tts(env, a, ctx = {}) {
 
   if ((a.delivery || 'link') === 'inline') {
     const idx = Math.min(Math.max(Number(a.scene) || 1, 1), scenes.length) - 1;
-    const { b64, mime, finish } = await ttsOnce(env, { text: scenes[idx], voice, style, model });
+    const { b64, mime, finish } = await ttsOnce(env, { text: scenes[idx], voice, style, model, ms: Number(env.GEMINI_TIMEOUT_MS) || GEMINI_DEADLINE_MS });
     const wavB64 = b64AsWav(b64, mime);
     const bytes = Math.floor(wavB64.length * 3 / 4);
     const sec = Math.max(0, (bytes - 44) / 48000);
@@ -705,8 +744,9 @@ const TOOLS = [
       system: { type: 'string', description: '(선택) 역할·답변 방식 지시. 예: 한국어로 간결하게, 근거를 함께' },
       model: { type: 'string', description: `(선택) 모델 이름. 기본 ${GEMINI_DEFAULT}. 무료 모델: ${GEMINI_FREE_MODELS.join(', ')}` },
       max_tokens: { type: 'number', description: '(선택) 답변 최대 토큰 (기본 4096, 최대 16384)' },
+      thinking: { type: 'string', enum: GEMINI_THINKING_LEVELS, description: `(선택) 생각 깊이. 기본 ${GEMINI_THINKING_DEFAULT}. 깊을수록 느려져 60초 제한에 걸릴 수 있어요. minimal은 flash-lite·3.6-flash만 지원` },
     }, required: ['question'] },
-    run: (env, a) => askGemini(env, { 질문: a.question, 지시: a.system, 모델: a.model, 최대길이: a.max_tokens }),
+    run: (env, a) => askGemini(env, { 질문: a.question, 지시: a.system, 모델: a.model, 최대길이: a.max_tokens, 생각: a.thinking }),
   },
   {
     name: 'tts',
