@@ -19,6 +19,7 @@ globalThis.fetch = async (url, init) => {
   if (url.includes('generativelanguage.googleapis.com')) {
     geminiReqs.push({ url, headers: init.headers, body: JSON.parse(init.body) });
     if (geminiMode === 'slow') return new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError'))));
+    if (geminiMode === '503-then-ok' && url.includes('gemini-3.8-flash')) return new Response(JSON.stringify({ error: { code: 503, message: 'high demand' } }), { status: 503 });
     if (geminiMode === '429' || (geminiMode === '429-then-ok' && url.includes('gemini-3.8-flash'))) return new Response(JSON.stringify({ error: { code: 429, message: 'Quota exceeded' } }), { status: 429 });
     return ok({ candidates: [{ content: { parts: [{ text: '생각 중', thought: true }, { text: '제미나이 답변입니다.' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 7 } });
   }
@@ -74,6 +75,11 @@ assert.ok(!g.isError && g.content[0].text.includes('gemini-3.5-flash-lite로 대
 assert.ok(!g.content[0].text.includes('생각 중'));
 g = await call('ask_gemini', { question: 'q', model: 'gemini-3.8-flash' });
 assert.ok(g.isError && g.content[0].text.includes('무료 한도'), '모델 지정 시 대체 안 함');
+geminiMode = '503-then-ok';
+g = await call('ask_gemini', { question: 'q' });
+assert.ok(!g.isError && g.content[0].text.includes('혼잡해서(503)'), g.content[0].text);
+g = await call('ask_gemini', { question: 'q', model: 'gemini-3.8-flash' });
+assert.ok(g.isError && g.content[0].text.includes('혼잡해요(503)'));
 geminiMode = 'ok';
 g = await call('ask_gemini', { question: 'q', thinking: 'minimal' });
 assert.equal(geminiReqs.at(-1).body.generationConfig.thinkingConfig.thinkingLevel, 'minimal');
