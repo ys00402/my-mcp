@@ -18,6 +18,7 @@ globalThis.fetch = async (url, init) => {
   if (url.includes('getIndvdLandPriceAttr')) return ok({ indvdLandPrices: { field: [{ stdrYear: '2025', stdrMt: '01', pblntfPclnd: '30000000' }, { stdrYear: '2026', stdrMt: '01', pblntfPclnd: '32000000' }] } });
   if (url.includes('generativelanguage.googleapis.com')) {
     geminiReqs.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+    if (geminiMode === 'slow') return new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError'))));
     if (geminiMode === '429' || (geminiMode === '429-then-ok' && url.includes('gemini-3.8-flash'))) return new Response(JSON.stringify({ error: { code: 429, message: 'Quota exceeded' } }), { status: 429 });
     return ok({ candidates: [{ content: { parts: [{ text: '생각 중', thought: true }, { text: '제미나이 답변입니다.' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 7 } });
   }
@@ -66,12 +67,23 @@ const g0 = geminiReqs[0];
 assert.ok(g0.url.endsWith('/models/gemini-3.8-flash:generateContent') && !g0.url.includes('gk'), '키가 URL에 없어야 함');
 assert.equal(g0.headers['x-goog-api-key'], 'gk');
 assert.equal(g0.body.systemInstruction.parts[0].text, '한국어로');
+assert.equal(g0.body.generationConfig.thinkingConfig.thinkingLevel, 'low', '생각 기본값 low');
 geminiMode = '429-then-ok';
 let g = await call('ask_gemini', { question: 'q' });
 assert.ok(!g.isError && g.content[0].text.includes('gemini-3.5-flash-lite로 대신'), g.content[0].text);
 assert.ok(!g.content[0].text.includes('생각 중'));
 g = await call('ask_gemini', { question: 'q', model: 'gemini-3.8-flash' });
 assert.ok(g.isError && g.content[0].text.includes('무료 한도'), '모델 지정 시 대체 안 함');
+geminiMode = 'ok';
+g = await call('ask_gemini', { question: 'q', thinking: 'minimal' });
+assert.equal(geminiReqs.at(-1).body.generationConfig.thinkingConfig.thinkingLevel, 'minimal');
+assert.ok(/생각 minimal · [\d.]+초/.test(g.content[0].text), g.content[0].text);
+g = await call('ask_gemini', { question: 'q', thinking: 'max' });
+assert.ok(g.isError && g.content[0].text.includes('thinking 값'));
+// 시간 초과: 클로드 60초 제한 전에 끊고 안내
+geminiMode = 'slow';
+const slowRes = await (await worker.fetch(new Request('https://x.dev/mcp/s3cret', { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ask_gemini', arguments: { question: 'q' } } }) }), { ...env, GEMINI_TIMEOUT_MS: '50' })).json();
+assert.ok(slowRes.result.isError && slowRes.result.content[0].text.includes('초 안에 오지 않아'), JSON.stringify(slowRes));
 geminiMode = 'ok';
 g = await (await post({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'ask_gemini', arguments: { question: 'q' } } })).json();
 const noKey = await (await worker.fetch(new Request('https://x.dev/mcp/s3cret', { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ask_gemini', arguments: { question: 'q' } } }) }), { ...env, GEMINI_API_KEY: '' })).json();
