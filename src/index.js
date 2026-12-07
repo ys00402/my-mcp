@@ -393,6 +393,7 @@ const TTS_PREBUILT = ['Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir', 'Leda', 'Oru
   'Enceladus', 'Iapetus', 'Umbriel', 'Algieba', 'Despina', 'Erinome', 'Algenib', 'Rasalgethi', 'Laomedeia', 'Achernar',
   'Alnilam', 'Schedar', 'Gacrux', 'Pulcherrima', 'Achird', 'Zubenelgenubi', 'Vindemiatrix', 'Sadachbia', 'Sadaltager', 'Sulafat'];
 const TTS_MAX_CHARS = 2000;     // 장면 하나가 이보다 길면 문장 단위로 다시 나눔
+const TTS_INLINE_MAX_CHARS = 900; // inline은 커넥터 시간 제한 때문에 더 짧게
 const TTS_URL_LIMIT = 14000;    // Workers URL 한도 16KB보다 조금 작게
 const TTS_WORDS_PER_SEC = 2.5;  // 길이 어림용 (영어 내레이션 평균)
 
@@ -559,8 +560,10 @@ function audioLink(origin, secret, { texts, voice, style, model }) {
 
 async function tts(env, a, ctx = {}) {
   const key = need(env, 'GEMINI_API_KEY', '제미나이');
-  const scenes = (Array.isArray(a.scenes) && a.scenes.length ? a.scenes.flatMap(s => splitScenes(s, a.max_chars || TTS_MAX_CHARS))
-    : a.split === false ? [splitScenes(a.script, 1e9).join(' ')].filter(Boolean) : splitScenes(a.script, a.max_chars || TTS_MAX_CHARS));
+  // inline은 클로드 커넥터 응답 시간(약 60초) 안에 끝나야 해서 장면을 더 짧게(약 1분 분량) 나눔
+  const maxChars = Number(a.max_chars) || (a.delivery === 'inline' ? TTS_INLINE_MAX_CHARS : TTS_MAX_CHARS);
+  const scenes = (Array.isArray(a.scenes) && a.scenes.length ? a.scenes.flatMap(s => splitScenes(s, maxChars))
+    : a.split === false ? [splitScenes(a.script, 1e9).join(' ')].filter(Boolean) : splitScenes(a.script, maxChars));
   if (!scenes.length) throw new UserError('읽을 영어 대본(script)을 넣어 주세요.');
   const model = String(a.model || env.TTS_MODEL || TTS_DEFAULT_MODEL).trim().replace(/^models\//, '');
   const style = a.style === '' ? '' : String(a.style || TTS_DEFAULT_STYLE);
@@ -716,7 +719,7 @@ const TOOLS = [
       delivery: { type: 'string', enum: ['link', 'inline'], description: '(선택) link=다운로드 링크(기본), inline=장면 하나를 base64 WAV로 바로' },
       scene: { type: 'number', description: '(inline 전용) 몇 번째 장면을 만들지 (1부터, 기본 1)' },
       split: { type: 'boolean', description: '(선택) false면 장면을 나누지 않고 한 번에 생성 (약 10분 이하)' },
-      max_chars: { type: 'number', description: `(선택) 장면 하나의 최대 글자 수, 넘으면 문장 단위로 나눔 (기본 ${TTS_MAX_CHARS})` },
+      max_chars: { type: 'number', description: `(선택) 장면 하나의 최대 글자 수, 넘으면 문장 단위로 나눔 (기본 link ${TTS_MAX_CHARS}, inline ${TTS_INLINE_MAX_CHARS})` },
       model: { type: 'string', description: `(선택) 음성 모델. 기본 ${TTS_DEFAULT_MODEL}` },
     } },
     run: (env, a, ctx) => tts(env, a, ctx),
