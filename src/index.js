@@ -360,6 +360,7 @@ function geminiErrorMessage(status, d, text, model) {
   if (status === 400 && /API key/i.test(msg)) return `제미나이 API 키가 올바르지 않아요. Cloudflare의 GEMINI_API_KEY 값을 다시 확인해 주세요. (${msg})`;
   if (status === 403) return `제미나이 API 접근이 거부됐어요(403). 키가 막혔거나 해당 프로젝트에서 API가 꺼져 있을 수 있어요. (${msg})`;
   if (status === 404) return `"${model}" 모델을 찾지 못했어요. 모델 이름을 확인해 주세요. 무료 모델 예: ${GEMINI_FREE_MODELS.join(', ')} (${msg})`;
+  if (status === 503) return `구글 제미나이 서버가 지금 혼잡해요(503). 잠시 뒤 다시 시도하거나 model을 ${GEMINI_FALLBACK}로 지정해 보세요. (${msg})`;
   if (status === 429) return `제미나이 무료 한도를 다 썼어요(429). 하루 한도는 미국 태평양 시간 자정(한국 오후 4~5시)에 초기화돼요. 남은 한도는 aistudio.google.com/rate-limit 에서 볼 수 있어요. (${msg})`;
   return `제미나이 API 오류 ${status}: ${msg}`;
 }
@@ -385,9 +386,11 @@ async function askGemini(env, { 질문, 지시, 모델, 최대길이, 생각 }) 
   try {
     res = await geminiOnce(key, model, body, left());
     // 기본 모델 한도가 찼으면, 사용자가 모델을 따로 고르지 않은 경우에 한해 flash-lite로 한 번 더 시도
-    if (res.status === 429 && !모델 && model !== GEMINI_FALLBACK) {
+    // 503(구글 서버 혼잡)도 같은 방식으로 대체
+    if ((res.status === 429 || res.status === 503) && !모델 && model !== GEMINI_FALLBACK) {
+      const why = res.status === 429 ? '무료 한도가 차서' : '구글 서버가 혼잡해서(503)';
       const second = await geminiOnce(key, GEMINI_FALLBACK, body, left());
-      if (second.status === 200) { note = `\n(참고: ${model} 무료 한도가 차서 ${GEMINI_FALLBACK}로 대신 답했어요.)`; used = GEMINI_FALLBACK; res = second; }
+      if (second.status === 200) { note = `\n(참고: ${model} ${why} ${GEMINI_FALLBACK}로 대신 답했어요.)`; used = GEMINI_FALLBACK; res = second; }
     }
   } catch (e) {
     if (e instanceof GeminiTimeout) throw new UserError(`제미나이 답이 ${deadline / 1000}초 안에 오지 않아 중단했어요(클로드는 약 60초까지만 기다려요). 질문을 나눠 보내거나, thinking을 minimal/low로, max_tokens를 줄이거나, model을 ${GEMINI_FALLBACK}로 바꿔 다시 시도해 주세요.`);
