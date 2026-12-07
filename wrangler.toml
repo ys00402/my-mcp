@@ -4,5 +4,6 @@ compatibility_date = "2026-11-01"
 workers_dev = true
 keep_vars = true
 
-# 비밀값(MCP_PATH_SECRET, LAW_OC, DATA_GO_KR_KEY, VWORLD_KEY, VWORLD_DOMAIN)은
+# 비밀값(MCP_PATH_SECRET, LAW_OC, DATA_GO_KR_KEY, VWORLD_KEY, VWORLD_DOMAIN,
+# GEMINI_API_KEY, GEMINI_MODEL)은
 # 여기에 쓰지 말고 Cloudflare 대시보드 → Settings → Variables and Secrets에 등록하세요.

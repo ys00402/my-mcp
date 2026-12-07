@@ -10,9 +10,11 @@
  *   DATA_GO_KR_KEY   공공데이터포털 일반 인증키 (Decoding 키)
  *   VWORLD_KEY       브이월드 인증키
  *   VWORLD_DOMAIN    (선택) 브이월드 키 발급 때 등록한 서비스 URL
+ *   GEMINI_API_KEY   구글 AI 스튜디오(aistudio.google.com/apikey)에서 발급한 제미나이 API 키
+ *   GEMINI_MODEL     (선택) 기본 제미나이 모델. 없으면 gemini-3.8-flash
  */
 
-const SERVER_INFO = { name: 'my-mcp', version: '0.3.0' };
+const SERVER_INFO = { name: 'my-mcp', version: '0.4.0' };
 const MAX_TEXT = 20000;
 
 /* ===================== 공용 도우미 ===================== */
@@ -316,6 +318,65 @@ async function landPrice(env, args) {
   return cut(`개별공시지가 — ${주소 || ''} (PNU ${pnu})\n` + lines.join('\n') + '\n\n출처: 국토교통부 개별공시지가(브이월드)');
 }
 
+/* ===================== 구글 제미나이 ===================== */
+
+const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+const GEMINI_DEFAULT = 'gemini-3.8-flash';
+// 무료 등급에서 쓸 수 있는 모델 (ai.google.dev 가격표 기준, 2026-12 확인)
+const GEMINI_FREE_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+const GEMINI_FALLBACK = 'gemini-3.5-flash-lite'; // 하루 한도가 넉넉한 쪽
+
+async function geminiOnce(key, model, body) {
+  const r = await fetch(`${GEMINI_BASE}/${encodeURIComponent(model)}:generateContent`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify(body),
+  });
+  const text = await r.text();
+  let d; try { d = JSON.parse(text); } catch { d = null; }
+  return { status: r.status, d, text };
+}
+
+function geminiErrorMessage(status, d, text, model) {
+  const msg = d?.error?.message || text.slice(0, 300);
+  if (status === 400 && /API key/i.test(msg)) return `제미나이 API 키가 올바르지 않아요. Cloudflare의 GEMINI_API_KEY 값을 다시 확인해 주세요. (${msg})`;
+  if (status === 403) return `제미나이 API 접근이 거부됐어요(403). 키가 막혔거나 해당 프로젝트에서 API가 꺼져 있을 수 있어요. (${msg})`;
+  if (status === 404) return `"${model}" 모델을 찾지 못했어요. 모델 이름을 확인해 주세요. 무료 모델 예: ${GEMINI_FREE_MODELS.join(', ')} (${msg})`;
+  if (status === 429) return `제미나이 무료 한도를 다 썼어요(429). 하루 한도는 미국 태평양 시간 자정(한국 오후 4~5시)에 초기화돼요. 남은 한도는 aistudio.google.com/rate-limit 에서 볼 수 있어요. (${msg})`;
+  return `제미나이 API 오류 ${status}: ${msg}`;
+}
+
+async function askGemini(env, { 질문, 지시, 모델, 최대길이 }) {
+  const key = need(env, 'GEMINI_API_KEY', '제미나이');
+  if (!질문 || !String(질문).trim()) throw new UserError('제미나이에게 물어볼 질문(question)을 넣어 주세요.');
+  const model = String(모델 || env.GEMINI_MODEL || GEMINI_DEFAULT).trim().replace(/^models\//, '');
+  const body = {
+    contents: [{ role: 'user', parts: [{ text: String(질문) }] }],
+    generationConfig: { maxOutputTokens: Math.min(Math.max(Number(최대길이) || 4096, 256), 16384) },
+  };
+  if (지시) body.systemInstruction = { parts: [{ text: String(지시) }] };
+
+  let used = model;
+  let res = await geminiOnce(key, model, body);
+  // 기본 모델 한도가 찼으면, 사용자가 모델을 따로 고르지 않은 경우에 한해 flash-lite로 한 번 더 시도
+  let note = '';
+  if (res.status === 429 && !모델 && model !== GEMINI_FALLBACK) {
+    const second = await geminiOnce(key, GEMINI_FALLBACK, body);
+    if (second.status === 200) { note = `\n(참고: ${model} 무료 한도가 차서 ${GEMINI_FALLBACK}로 대신 답했어요.)`; used = GEMINI_FALLBACK; res = second; }
+  }
+  if (res.status !== 200) throw new UserError(geminiErrorMessage(res.status, res.d, res.text, used));
+
+  const d = res.d || {};
+  if (d.promptFeedback?.blockReason) throw new UserError(`제미나이가 질문을 거절했어요 (사유: ${d.promptFeedback.blockReason}).`);
+  const cand = d.candidates?.[0];
+  const answer = asArray(cand?.content?.parts).filter(p => p.text && !p.thought).map(p => p.text).join('').trim();
+  if (!answer) throw new UserError(`제미나이가 빈 답을 보냈어요 (종료 사유: ${cand?.finishReason || '알 수 없음'}).`);
+  const cutNote = cand?.finishReason === 'MAX_TOKENS' ? '\n…(최대 길이에 닿아 답이 잘렸어요. max_tokens를 늘려 다시 물어보세요.)' : '';
+  const u = d.usageMetadata;
+  const usage = u ? ` · 토큰 입력 ${u.promptTokenCount ?? '-'} / 출력 ${u.candidatesTokenCount ?? '-'}` : '';
+  return cut(`${answer}${cutNote}${note}\n\n— 답변: Google ${used} (Gemini API${usage})`);
+}
+
 /* ===================== 도구 목록 ===================== */
 // 클로드 규칙: 도구 이름·입력값 이름은 영문/숫자/_/-/. 만 가능 (설명은 한글 OK)
 
@@ -385,6 +446,17 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { address: { type: 'string', description: '주소. 예: 서울 강남구 대치동 316' } }, required: ['address'] },
     run: async (env, a) => (await addressToPnu(env, a.address)).map(i => `${i.주소} → PNU ${i.pnu} (시군구 ${i.pnu.slice(0, 5)}, 법정동 ${i.pnu.slice(5, 10)})`).join('\n'),
   },
+  {
+    name: 'ask_gemini',
+    description: '[제미나이] 구글 Gemini에게 질문하고 답을 받아옵니다. 교차검증·다른 관점 비교용. 무료 등급은 입력 내용이 구글 제품 개선에 쓰일 수 있으니 개인정보(이름·연락처·주민번호·소유자명부 등)나 업무 기밀은 보내지 말고, 필요하면 익명화해서 보내세요. 하루 호출 한도가 작으니 꼭 필요할 때만 쓰세요.',
+    inputSchema: { type: 'object', properties: {
+      question: { type: 'string', description: '제미나이에게 보낼 질문 전문. 앞 대화를 모르니 필요한 맥락을 모두 담으세요.' },
+      system: { type: 'string', description: '(선택) 역할·답변 방식 지시. 예: 한국어로 간결하게, 근거를 함께' },
+      model: { type: 'string', description: `(선택) 모델 이름. 기본 ${GEMINI_DEFAULT}. 무료 모델: ${GEMINI_FREE_MODELS.join(', ')}` },
+      max_tokens: { type: 'number', description: '(선택) 답변 최대 토큰 (기본 4096, 최대 16384)' },
+    }, required: ['question'] },
+    run: (env, a) => askGemini(env, { 질문: a.question, 지시: a.system, 모델: a.model, 최대길이: a.max_tokens }),
+  },
 ];
 
 /* ===================== MCP (Streamable HTTP, stateless) ===================== */
@@ -409,7 +481,7 @@ async function handleRpc(msg, env) {
         protocolVersion: params?.protocolVersion || '2025-06-18',
         capabilities: { tools: { listChanged: false } },
         serverInfo: SERVER_INFO,
-        instructions: '윤성님 개인 MCP 서버. 법령은 law_search → law_text 순서로, 부동산 정보(apt_trade, building_register, land_use_plan, land_price)는 주소로 바로 조회하세요. 결과의 출처를 답변에 밝혀 주세요.',
+        instructions: '윤성님 개인 MCP 서버. 법령은 law_search → law_text 순서로, 부동산 정보(apt_trade, building_register, land_use_plan, land_price)는 주소로 바로 조회하세요. ask_gemini는 구글 제미나이에게 교차검증을 맡길 때 쓰고, 개인정보는 보내지 마세요. 결과의 출처를 답변에 밝혀 주세요.',
       });
     case 'ping':
       return rpcResult(id, {});
@@ -446,7 +518,7 @@ export default {
       return new Response(
         `my-mcp 서버가 켜져 있어요 (버전 ${SERVER_INFO.version}). 접속 주소는 /mcp/<비밀주소> 입니다.\n도구: ${TOOLS.map(t => t.name).join(', ')}\n\n` +
         `MCP_PATH_SECRET: ${st('MCP_PATH_SECRET')}${note}\n` +
-        `LAW_OC: ${st('LAW_OC')}\nDATA_GO_KR_KEY: ${st('DATA_GO_KR_KEY')}\nVWORLD_KEY: ${st('VWORLD_KEY')}\n`,
+        `LAW_OC: ${st('LAW_OC')}\nDATA_GO_KR_KEY: ${st('DATA_GO_KR_KEY')}\nVWORLD_KEY: ${st('VWORLD_KEY')}\nGEMINI_API_KEY: ${st('GEMINI_API_KEY')}\nGEMINI_MODEL: ${env.GEMINI_MODEL || `(기본값 ${GEMINI_DEFAULT})`}\n`,
         { headers: { 'content-type': 'text/plain; charset=utf-8' } });
     }
 

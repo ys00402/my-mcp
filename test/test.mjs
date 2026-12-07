@@ -2,9 +2,11 @@
 import worker, { _internal } from '../src/index.js';
 import assert from 'node:assert/strict';
 
-const env = { MCP_PATH_SECRET: 's3cret', LAW_OC: 'test', DATA_GO_KR_KEY: 'k+/=', VWORLD_KEY: 'vk' };
+const env = { MCP_PATH_SECRET: 's3cret', LAW_OC: 'test', DATA_GO_KR_KEY: 'k+/=', VWORLD_KEY: 'vk', GEMINI_API_KEY: 'gk' };
+let geminiMode = 'ok';
+const geminiReqs = [];
 const calls = [];
-globalThis.fetch = async (url) => {
+globalThis.fetch = async (url, init) => {
   url = String(url); calls.push(url);
   const ok = (b, type='application/json') => new Response(typeof b === 'string' ? b : JSON.stringify(b), { headers: { 'content-type': type } });
   if (url.includes('lawSearch.do')) return ok({ LawSearch: { totalCnt: '1', law: { 법령명한글: '도시 및 주거환경정비법', 법령일련번호: '270000', 시행일자: '20260101', 법령구분명: '법률' } } });
@@ -14,6 +16,11 @@ globalThis.fetch = async (url) => {
   if (url.includes('BldRgstHubService')) return ok(`<response><header><resultCode>00</resultCode></header><body><items><item><bldNm>은마아파트</bldNm><mainPurpsCdNm>공동주택</mainPurpsCdNm><vlRat>204.25</vlRat><grndFlrCnt>14</grndFlrCnt><hhldCnt>4424</hhldCnt><useAprDay>19791206</useAprDay><platPlc>서울특별시 강남구 대치동 316</platPlc></item></items><totalCount>1</totalCount></body></response>`);
   if (url.includes('getLandUseAttr')) return ok({ landUses: { field: [{ prposAreaDstrcCodeNm: '제3종일반주거지역', cnflcAtNm: '포함' }, { prposAreaDstrcCodeNm: '제3종일반주거지역', cnflcAtNm: '포함' }] } });
   if (url.includes('getIndvdLandPriceAttr')) return ok({ indvdLandPrices: { field: [{ stdrYear: '2025', stdrMt: '01', pblntfPclnd: '30000000' }, { stdrYear: '2026', stdrMt: '01', pblntfPclnd: '32000000' }] } });
+  if (url.includes('generativelanguage.googleapis.com')) {
+    geminiReqs.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+    if (geminiMode === '429' || (geminiMode === '429-then-ok' && url.includes('gemini-3.8-flash'))) return new Response(JSON.stringify({ error: { code: 429, message: 'Quota exceeded' } }), { status: 429 });
+    return ok({ candidates: [{ content: { parts: [{ text: '생각 중', thought: true }, { text: '제미나이 답변입니다.' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 7 } });
+  }
   return new Response('unexpected', { status: 500 });
 };
 
@@ -42,6 +49,7 @@ for (const [n, a] of [
   ['land_use_plan', { address: '서울 강남구 대치동 316' }],
   ['land_price', { pnu: '1168010600103160000' }],
   ['address_to_pnu', { address: '대치동 316' }],
+  ['ask_gemini', { question: '서울의 수도는?', system: '한국어로' }],
 ]) {
   const r = await call(n, a);
   assert.ok(!r.isError, n + ': ' + r.content[0].text);
@@ -53,4 +61,21 @@ assert.ok(bad.isError);
 assert.ok(calls.some(u => u.includes('JO=003500')), '조문코드');
 assert.ok(calls.some(u => u.includes('platGbCd=0&bun=0316&ji=0000')), 'PNU 분해');
 assert.ok(calls.some(u => u.includes('serviceKey=k%2B%2F%3D')), '키 인코딩');
+// 5) 제미나이: 키는 주소가 아니라 헤더로, 생각(thought) 부분은 빼고, 한도 초과 시 대체 모델
+const g0 = geminiReqs[0];
+assert.ok(g0.url.endsWith('/models/gemini-3.8-flash:generateContent') && !g0.url.includes('gk'), '키가 URL에 없어야 함');
+assert.equal(g0.headers['x-goog-api-key'], 'gk');
+assert.equal(g0.body.systemInstruction.parts[0].text, '한국어로');
+geminiMode = '429-then-ok';
+let g = await call('ask_gemini', { question: 'q' });
+assert.ok(!g.isError && g.content[0].text.includes('gemini-3.5-flash-lite로 대신'), g.content[0].text);
+assert.ok(!g.content[0].text.includes('생각 중'));
+g = await call('ask_gemini', { question: 'q', model: 'gemini-3.8-flash' });
+assert.ok(g.isError && g.content[0].text.includes('무료 한도'), '모델 지정 시 대체 안 함');
+geminiMode = 'ok';
+g = await (await post({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'ask_gemini', arguments: { question: 'q' } } })).json();
+const noKey = await (await worker.fetch(new Request('https://x.dev/mcp/s3cret', { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ask_gemini', arguments: { question: 'q' } } }) }), { ...env, GEMINI_API_KEY: '' })).json();
+assert.ok(noKey.result.isError && noKey.result.content[0].text.includes('GEMINI_API_KEY'));
+const home = await (await worker.fetch(new Request('https://x.dev/'), env)).text();
+assert.ok(home.includes('GEMINI_API_KEY: 등록됨') && !home.includes('gk\n'));
 console.log('\n모든 테스트 통과 ✅');
