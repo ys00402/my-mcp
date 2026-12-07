@@ -18,6 +18,7 @@ globalThis.fetch = async (url, init) => {
   if (url.includes('getIndvdLandPriceAttr')) return ok({ indvdLandPrices: { field: [{ stdrYear: '2025', stdrMt: '01', pblntfPclnd: '30000000' }, { stdrYear: '2026', stdrMt: '01', pblntfPclnd: '32000000' }] } });
   if (url.includes('generativelanguage.googleapis.com')) {
     geminiReqs.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+    if (geminiMode === 'slow-primary' && url.includes('gemini-3.8-flash')) return new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError'))));
     if (geminiMode === 'slow') return new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError'))));
     if (geminiMode === '503-then-ok' && url.includes('gemini-3.8-flash')) return new Response(JSON.stringify({ error: { code: 503, message: 'high demand' } }), { status: 503 });
     if (geminiMode === '429' || (geminiMode === '429-then-ok' && url.includes('gemini-3.8-flash'))) return new Response(JSON.stringify({ error: { code: 429, message: 'Quota exceeded' } }), { status: 429 });
@@ -90,6 +91,9 @@ assert.ok(g.isError && g.content[0].text.includes('thinking 값'));
 geminiMode = 'slow';
 const slowRes = await (await worker.fetch(new Request('https://x.dev/mcp/s3cret', { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ask_gemini', arguments: { question: 'q' } } }) }), { ...env, GEMINI_TIMEOUT_MS: '50' })).json();
 assert.ok(slowRes.result.isError && slowRes.result.content[0].text.includes('초 안에 오지 않아'), JSON.stringify(slowRes));
+geminiMode = 'slow-primary';
+const slow2 = await (await worker.fetch(new Request('https://x.dev/mcp/s3cret', { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ask_gemini', arguments: { question: 'q' } } }) }), { ...env, GEMINI_TIMEOUT_MS: '200' })).json();
+assert.ok(!slow2.result.isError && slow2.result.content[0].text.includes('답하지 않아서 gemini-3.5-flash-lite로 대신'), JSON.stringify(slow2));
 geminiMode = 'ok';
 g = await (await post({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'ask_gemini', arguments: { question: 'q' } } })).json();
 const noKey = await (await worker.fetch(new Request('https://x.dev/mcp/s3cret', { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ask_gemini', arguments: { question: 'q' } } }) }), { ...env, GEMINI_API_KEY: '' })).json();

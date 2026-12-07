@@ -14,7 +14,7 @@
  *   GEMINI_MODEL     (선택) 기본 제미나이 모델. 없으면 gemini-3.8-flash
  */
 
-const SERVER_INFO = { name: 'my-mcp', version: '0.4.2' };
+const SERVER_INFO = { name: 'my-mcp', version: '0.4.3' };
 const MAX_TEXT = 20000;
 
 /* ===================== 공용 도우미 ===================== */
@@ -380,16 +380,25 @@ async function askGemini(env, { 질문, 지시, 모델, 최대길이, 생각 }) 
   const deadline = Number(env.GEMINI_TIMEOUT_MS) || GEMINI_DEADLINE_MS; // 테스트용으로만 바꿈
   const started = Date.now();
   const left = () => deadline - (Date.now() - started);
+  // 기본 모델은 제한 시간의 60%(30초)까지만 기다리고, 남은 20초로 flash-lite(긴 검수 약 15초)에 넘김
+  const primaryMs = Math.round(deadline * 0.6);
   let used = model;
   let res, note = '';
+  // 사용자가 모델을 따로 고르지 않았으면, 기본 모델이 한도 초과(429)·혼잡(503)·느림(30초 초과)일 때 flash-lite로 한 번 더 시도
+  const canFallback = !모델 && model !== GEMINI_FALLBACK;
   try {
-    res = await geminiOnce(key, model, body, left());
-    // 기본 모델 한도가 찼으면, 사용자가 모델을 따로 고르지 않은 경우에 한해 flash-lite로 한 번 더 시도
-    // 503(구글 서버 혼잡)도 같은 방식으로 대체
-    if ((res.status === 429 || res.status === 503) && !모델 && model !== GEMINI_FALLBACK) {
-      const why = res.status === 429 ? '무료 한도가 차서' : '구글 서버가 혼잡해서(503)';
+    let why = '';
+    try {
+      res = await geminiOnce(key, model, body, canFallback ? Math.min(left(), primaryMs) : left());
+      if (res.status === 429) why = '무료 한도가 차서';
+      if (res.status === 503) why = '구글 서버가 혼잡해서(503)';
+    } catch (e) {
+      if (!(e instanceof GeminiTimeout) || !canFallback) throw e;
+      why = `${Math.round(primaryMs / 1000)}초 안에 답하지 않아서`;
+    }
+    if (why && canFallback) {
       const second = await geminiOnce(key, GEMINI_FALLBACK, body, left());
-      if (second.status === 200) { note = `\n(참고: ${model} ${why} ${GEMINI_FALLBACK}로 대신 답했어요.)`; used = GEMINI_FALLBACK; res = second; }
+      if (second.status === 200 || !res) { note = `\n(참고: ${model}이(가) ${why} ${GEMINI_FALLBACK}로 대신 답했어요.)`; used = GEMINI_FALLBACK; res = second; }
     }
   } catch (e) {
     if (e instanceof GeminiTimeout) throw new UserError(`제미나이 답이 ${deadline / 1000}초 안에 오지 않아 중단했어요(클로드는 약 60초까지만 기다려요). 질문을 나눠 보내거나, thinking을 minimal/low로, max_tokens를 줄이거나, model을 ${GEMINI_FALLBACK}로 바꿔 다시 시도해 주세요.`);
