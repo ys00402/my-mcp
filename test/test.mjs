@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 const env = { MCP_PATH_SECRET: 's3cret', LAW_OC: 'test', DATA_GO_KR_KEY: 'k+/=', VWORLD_KEY: 'vk', GEMINI_API_KEY: 'gk' };
 let geminiMode = 'ok';
 const geminiReqs = [];
+const ttsReqs = [];
+let ttsMode = 'ok';
 const calls = [];
 globalThis.fetch = async (url, init) => {
   url = String(url); calls.push(url);
@@ -16,6 +18,22 @@ globalThis.fetch = async (url, init) => {
   if (url.includes('BldRgstHubService')) return ok(`<response><header><resultCode>00</resultCode></header><body><items><item><bldNm>은마아파트</bldNm><mainPurpsCdNm>공동주택</mainPurpsCdNm><vlRat>204.25</vlRat><grndFlrCnt>14</grndFlrCnt><hhldCnt>4424</hhldCnt><useAprDay>19791206</useAprDay><platPlc>서울특별시 강남구 대치동 316</platPlc></item></items><totalCount>1</totalCount></body></response>`);
   if (url.includes('getLandUseAttr')) return ok({ landUses: { field: [{ prposAreaDstrcCodeNm: '제3종일반주거지역', cnflcAtNm: '포함' }, { prposAreaDstrcCodeNm: '제3종일반주거지역', cnflcAtNm: '포함' }] } });
   if (url.includes('getIndvdLandPriceAttr')) return ok({ indvdLandPrices: { field: [{ stdrYear: '2025', stdrMt: '01', pblntfPclnd: '30000000' }, { stdrYear: '2026', stdrMt: '01', pblntfPclnd: '32000000' }] } });
+  if (url.includes('generativelanguage.googleapis.com/v1beta/voices')) {
+    ttsReqs.push({ url, headers: init?.headers });
+    return ok({ voices: [{ id: 'voice_riko123', displayName: 'Riko', languageCode: 'en-US', gender: 'FEMALE', description: 'warm narrator' }] });
+  }
+  if (url.includes('-tts:generateContent')) {
+    const body = JSON.parse(init.body);
+    ttsReqs.push({ url, headers: init.headers, body });
+    if (ttsMode === 'legacy' && body.generationConfig.speechConfig.voiceConfig.voice) return new Response(JSON.stringify({ error: { code: 400, message: 'Invalid JSON payload received. Unknown name "voice"' } }), { status: 400 });
+    if (ttsMode === '429') return new Response(JSON.stringify({ error: { code: 429, message: 'Quota exceeded' } }), { status: 429 });
+    // 가짜 소리: 글자 수만큼 샘플(16비트) → WAV
+    const n = body.contents[0].parts[0].text.length;
+    const pcm = new Uint8Array(n * 2).map((_, i) => i % 251);
+    const wav = _internal.pcmToWav([pcm], 24000, 1, 16);
+    const data = Buffer.from(ttsMode === 'pcm' ? pcm : wav).toString('base64');
+    return ok({ candidates: [{ content: { parts: [{ inlineData: { mimeType: ttsMode === 'pcm' ? 'audio/L16;codec=pcm;rate=24000' : 'audio/wav', data } }] }, finishReason: 'STOP' }] });
+  }
   if (url.includes('generativelanguage.googleapis.com')) {
     geminiReqs.push({ url, headers: init.headers, body: JSON.parse(init.body) });
     if (geminiMode === 'slow-primary' && url.includes('gemini-3.8-flash')) return new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError'))));
@@ -100,4 +118,88 @@ const noKey = await (await worker.fetch(new Request('https://x.dev/mcp/s3cret', 
 assert.ok(noKey.result.isError && noKey.result.content[0].text.includes('GEMINI_API_KEY'));
 const home = await (await worker.fetch(new Request('https://x.dev/'), env)).text();
 assert.ok(home.includes('GEMINI_API_KEY: 등록됨') && !home.includes('gk\n'));
+
+// 6) 음성(tts)
+const { splitScenes, wavToPcm } = _internal;
+const script = `[Scene 1]\nMars has a day that is a little longer than ours.\nIt lasts 24 hours and 39 minutes.\n\n---\nScene 2: Night\nAt night the sky turns dark blue.\n\n# Scene 3\nDawn on Mars is blue.`;
+assert.deepEqual(splitScenes(script), ['Mars has a day that is a little longer than ours. It lasts 24 hours and 39 minutes.', 'At night the sky turns dark blue.', 'Dawn on Mars is blue.']);
+assert.deepEqual(splitScenes('First paragraph.\n\nSecond paragraph.'), ['First paragraph.', 'Second paragraph.']);
+assert.deepEqual(splitScenes('Scene 2: The sun rises. It is cold.'), ['Scene 2: The sun rises. It is cold.'], '문장이 붙은 줄은 대본으로');
+const long = splitScenes('One two three. Four five six. Seven eight nine.', 20);
+assert.ok(long.length === 3 && long.every(x => x.length <= 20), '긴 장면은 문장 단위로: ' + JSON.stringify(long));
+
+// 6-1) 링크 방식(기본): 목소리 Riko → 라이브러리 ID, 링크 3개 + 전체 링크, 이 단계에선 음성 생성 안 함
+let t = await call('tts', { script });
+assert.ok(!t.isError, t.content[0].text);
+let txt = t.content[0].text;
+console.log('\n### tts (link)\n' + txt);
+assert.ok(txt.includes('Riko (voice_riko123)') && txt.includes('gemini-3.8-flash-tts') && txt.includes('장면 3개'));
+assert.ok(ttsReqs[0].url.includes('/v1beta/voices?') && ttsReqs[0].url.includes('search=Riko') && ttsReqs[0].headers['x-goog-api-key'] === 'gk' && !ttsReqs[0].url.includes('gk'));
+assert.ok(!ttsReqs.some(r => r.url.includes(':generateContent')), '링크 방식은 다운로드 때 생성');
+const links = [...txt.matchAll(/https:\/\/x\.dev\/audio\/s3cret\/\?\S+/g)].map(m => m[0]);
+assert.equal(links.length, 4, '장면 3 + 전체 1');
+// 장면 링크 다운로드 → WAV
+let r = await worker.fetch(new Request(links[0]), env);
+assert.equal(r.status, 200); assert.equal(r.headers.get('content-type'), 'audio/wav');
+let wav = new Uint8Array(await r.arrayBuffer());
+let parsed = wavToPcm(wav);
+assert.equal(parsed.rate, 24000); assert.equal(parsed.channels, 1); assert.equal(parsed.bits, 16);
+assert.equal(parsed.pcm.length, splitScenes(script)[0].length * 2);
+const req0 = ttsReqs.find(x => x.url.includes(':generateContent'));
+assert.ok(req0.url.endsWith('/models/gemini-3.8-flash-tts:generateContent'));
+assert.deepEqual(req0.body.generationConfig.responseModalities, ['AUDIO']);
+assert.equal(req0.body.generationConfig.speechConfig.voiceConfig.voice, 'voice_riko123');
+assert.ok(/podcast/i.test(req0.body.contents[0].parts[0].speech_metadata.style));
+// 전체 링크 → 장면 3개를 이어 붙인 한 파일
+r = await worker.fetch(new Request(links[3]), env);
+parsed = wavToPcm(new Uint8Array(await r.arrayBuffer()));
+assert.equal(parsed.pcm.length, splitScenes(script).join('').length * 2, '이어 붙인 길이');
+// 헤더 없는 PCM이 와도 WAV로
+ttsMode = 'pcm';
+r = await worker.fetch(new Request(links[1]), env);
+parsed = wavToPcm(new Uint8Array(await r.arrayBuffer()));
+assert.equal(parsed.pcm.length, splitScenes(script)[1].length * 2);
+// 비밀주소가 틀리면 404, 한도 초과면 오류 문구
+assert.equal((await worker.fetch(new Request(links[0].replace('s3cret', 'nope')), env)).status, 404);
+ttsMode = '429';
+r = await worker.fetch(new Request(links[0]), env);
+assert.equal(r.status, 502); assert.ok((await r.text()).includes('무료 한도'));
+
+// 6-2) inline 방식: 기본 목소리(프리빌트)는 목록 조회 없이, 장면 2를 base64 WAV로
+ttsMode = 'ok'; ttsReqs.length = 0;
+t = await call('tts', { script, voice: 'kore', delivery: 'inline', scene: 2, style: 'cheerful' });
+assert.ok(!t.isError, t.content[0].text);
+txt = t.content[0].text;
+assert.ok(!ttsReqs.some(x => x.url.includes('/voices')), '프리빌트는 조회 안 함');
+assert.equal(ttsReqs[0].body.generationConfig.speechConfig.voiceConfig.voice, 'Kore');
+assert.equal(ttsReqs[0].body.contents[0].parts[0].speech_metadata.style, 'cheerful');
+const b64 = txt.split('\nWAV_BASE64\n')[1].split('\nEND_WAV_BASE64')[0];
+parsed = wavToPcm(new Uint8Array(Buffer.from(b64, 'base64')));
+assert.equal(parsed.pcm.length, splitScenes(script)[1].length * 2);
+assert.ok(txt.includes('장면 2/3') && txt.includes('scene=3'));
+// 큰 결과도 잘리지 않아야 함 (20,000자 자르기 예외)
+const big = 'This is a fairly long sentence for testing. '.repeat(300);
+t = await call('tts', { script: big, voice: 'Kore', delivery: 'inline', split: false });
+const b64big = t.content[0].text.split('\nWAV_BASE64\n')[1].split('\nEND_WAV_BASE64')[0];
+assert.ok(b64big.length > 20000 && wavToPcm(new Uint8Array(Buffer.from(b64big, 'base64'))).pcm.length === big.trim().length * 2, '잘리지 않음');
+// PCM으로 와도 inline 결과는 WAV
+ttsMode = 'pcm';
+t = await call('tts', { script: 'Hello there.', voice: 'Kore', delivery: 'inline' });
+assert.ok(t.content[0].text.split('\nWAV_BASE64\n')[1].startsWith('UklGR'));
+// 예전 요청 형식(prebuiltVoiceConfig)만 받는 경우 한 번 더 시도
+ttsMode = 'legacy'; ttsReqs.length = 0;
+t = await call('tts', { script: 'Hello there.', voice: 'Kore', delivery: 'inline' });
+assert.ok(!t.isError, t.content[0].text);
+assert.equal(ttsReqs[1].body.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Kore');
+ttsMode = 'ok';
+// 없는 목소리 · 빈 대본
+t = await call('tts', { script: 'Hi.', voice: 'Nobody' });
+assert.ok(t.isError && t.content[0].text.includes('찾지 못했어요'));
+t = await call('tts', { script: '   ' });
+assert.ok(t.isError && t.content[0].text.includes('대본'));
+// 목소리 목록
+t = await call('tts_voices', { search: 'Riko' });
+assert.ok(!t.isError && t.content[0].text.includes('Riko [voice_riko123]'));
+console.log('\n### tts_voices\n' + t.content[0].text);
+
 console.log('\n모든 테스트 통과 ✅');

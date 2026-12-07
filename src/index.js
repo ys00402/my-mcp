@@ -12,9 +12,10 @@
  *   VWORLD_DOMAIN    (선택) 브이월드 키 발급 때 등록한 서비스 URL
  *   GEMINI_API_KEY   구글 AI 스튜디오(aistudio.google.com/apikey)에서 발급한 제미나이 API 키
  *   GEMINI_MODEL     (선택) 기본 제미나이 모델. 없으면 gemini-3.8-flash
+ *   TTS_MODEL        (선택) 음성 생성 모델. 없으면 gemini-3.8-flash-tts
  */
 
-const SERVER_INFO = { name: 'my-mcp', version: '0.4.3' };
+const SERVER_INFO = { name: 'my-mcp', version: '0.5.0' };
 const MAX_TEXT = 20000;
 
 /* ===================== 공용 도우미 ===================== */
@@ -418,6 +419,266 @@ async function askGemini(env, { 질문, 지시, 모델, 최대길이, 생각 }) 
   return cut(`${answer}${cutNote}${note}\n\n— 답변: Google ${used} (Gemini API${usage} · 생각 ${level} · ${secs}초)`);
 }
 
+/* ===================== 구글 제미나이 음성 생성(TTS) ===================== */
+// 공식 문서: https://ai.google.dev/gemini-api/docs/generate-content/speech-generation (2026-12 확인)
+//  - 요청: contents[].parts[].text = 읽을 대본 그대로, parts[].speech_metadata.style = 말투 지시
+//          generationConfig.responseModalities = ["AUDIO"], speechConfig.voiceConfig.voice = 목소리
+//  - 응답: candidates[0].content.parts[0].inlineData.data (base64). 기본 WAV(24kHz·모노·16비트)
+//  - 출력 한도 16,384토큰 = 25토큰/초 → 요청 1번에 최대 약 10분
+
+const TTS_DEFAULT_MODEL = 'gemini-3.8-flash-tts';
+const TTS_DEFAULT_VOICE = 'Riko';
+const TTS_DEFAULT_STYLE = 'Calm, steady podcast narration at an even, moderate pace';
+// 기본(프리빌트) 목소리 30종 — 이 밖의 이름은 확장 목소리 라이브러리(GET /v1beta/voices)에서 찾아 ID로 바꿈
+const TTS_PREBUILT = ['Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir', 'Leda', 'Orus', 'Aoede', 'Callirrhoe', 'Autonoe',
+  'Enceladus', 'Iapetus', 'Umbriel', 'Algieba', 'Despina', 'Erinome', 'Algenib', 'Rasalgethi', 'Laomedeia', 'Achernar',
+  'Alnilam', 'Schedar', 'Gacrux', 'Pulcherrima', 'Achird', 'Zubenelgenubi', 'Vindemiatrix', 'Sadachbia', 'Sadaltager', 'Sulafat'];
+const TTS_MAX_CHARS = 2000;     // 장면 하나가 이보다 길면 문장 단위로 다시 나눔
+const TTS_INLINE_MAX_CHARS = 900; // inline은 커넥터 시간 제한 때문에 더 짧게
+const TTS_URL_LIMIT = 14000;    // Workers URL 한도 16KB보다 조금 작게
+const TTS_WORDS_PER_SEC = 2.5;  // 길이 어림용 (영어 내레이션 평균)
+
+/** 대본 → 장면 배열. [Scene 1] / Scene 2: / # 제목 / --- 줄로 나누고, 표시가 없으면 빈 줄(문단)로 나눔 */
+function splitScenes(script, maxChars = TTS_MAX_CHARS) {
+  const lines = String(script || '').replace(/\r/g, '').split('\n');
+  // 장면 표시 줄: [Scene 1 - Dawn] / Scene 2: Night (짧은 제목만) / # 제목 / --- 등. 문장(마침표 등)이 붙은 줄은 대본으로 봄
+  const marker = /^\s*(?:\[\s*scene\b[^\]]*\]|\(?\s*scene\s*\d+\s*\)?\s*(?:[:\-–—]\s*[^.!?]{0,40})?|#{1,6}\s.*|-{3,}|={3,}|\*{3,})\s*$/i;
+  const hasMarker = lines.some(l => marker.test(l));
+  let blocks = [];
+  if (hasMarker) {
+    let cur = [];
+    for (const l of lines) {
+      if (marker.test(l)) { if (cur.join('').trim()) blocks.push(cur.join('\n')); cur = []; }
+      else cur.push(l);
+    }
+    if (cur.join('').trim()) blocks.push(cur.join('\n'));
+  } else {
+    blocks = String(script || '').replace(/\r/g, '').split(/\n\s*\n/);
+  }
+  blocks = blocks.map(b => b.replace(/\s*\n\s*/g, ' ').trim()).filter(Boolean);
+  const out = [];
+  for (const b of blocks) {
+    if (b.length <= maxChars) { out.push(b); continue; }
+    const sentences = b.match(/[^.!?…]+[.!?…]+["')\]]*\s*|[^.!?…]+$/g) || [b];
+    let cur = '';
+    for (const s of sentences) {
+      if (cur && (cur + s).length > maxChars) { out.push(cur.trim()); cur = ''; }
+      if (s.length > maxChars) { for (let i = 0; i < s.length; i += maxChars) out.push(s.slice(i, i + maxChars).trim()); continue; }
+      cur += s;
+    }
+    if (cur.trim()) out.push(cur.trim());
+  }
+  return out;
+}
+
+const estSeconds = text => Math.round(String(text).split(/\s+/).filter(Boolean).length / TTS_WORDS_PER_SEC);
+const mmss = s => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}`;
+
+/** 확장 목소리 라이브러리 목록 (GET /v1beta/voices). 응답 모양이 문서에 없어 여러 이름을 모두 받아줌 */
+async function listVoices(key, { search, pageSize = 50 } = {}) {
+  const qs = new URLSearchParams({ page_size: String(pageSize) });
+  if (search) qs.set('search', search);
+  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/voices?${qs}`, { headers: { 'x-goog-api-key': key } });
+  const text = await r.text();
+  let d; try { d = JSON.parse(text); } catch { d = null; }
+  if (r.status !== 200) throw new UserError(geminiErrorMessage(r.status, d, text, 'voices'));
+  const arr = asArray(d?.voices || d?.items || Object.values(d || {}).find(Array.isArray));
+  return arr.map(v => ({
+    id: String(v.id || v.voiceId || v.voice_id || String(v.name || '').split('/').pop() || ''),
+    name: String(v.displayName || v.display_name || v.name || v.id || ''),
+    lang: v.languageCode || v.language_code || '', accent: v.accent || '', gender: v.gender || '', pitch: v.pitch || '',
+    desc: v.description || '',
+  }));
+}
+
+/** 목소리 이름 → API에 넣을 값. 기본 30종·voice_ ID는 그대로, 그 밖(예: Riko)은 라이브러리에서 이름으로 찾아 ID로 */
+async function resolveVoice(key, voice) {
+  const v = String(voice || TTS_DEFAULT_VOICE).trim();
+  const pre = TTS_PREBUILT.find(p => p.toLowerCase() === v.toLowerCase());
+  if (pre) return { voice: pre, label: pre };
+  if (/^voice(key)?_/i.test(v)) return { voice: v, label: v };
+  const found = await listVoices(key, { search: v });
+  const hit = found.find(f => f.name.toLowerCase() === v.toLowerCase() || f.id.toLowerCase() === v.toLowerCase())
+    || found.find(f => f.name.toLowerCase().startsWith(v.toLowerCase()));
+  if (!hit || !hit.id) {
+    throw new UserError(`"${v}" 목소리를 찾지 못했어요. tts_voices 도구로 목소리 목록을 검색하거나, 기본 목소리(예: ${TTS_PREBUILT.slice(0, 6).join(', ')}) 중에서 골라 주세요.` +
+      (found.length ? ` 비슷한 결과: ${found.slice(0, 5).map(f => `${f.name}(${f.id})`).join(', ')}` : ''));
+  }
+  return { voice: hit.id, label: `${hit.name} (${hit.id})` };
+}
+
+function ttsBody(text, voice, style, legacyVoice = false) {
+  const part = { text: String(text) };
+  if (style) part.speech_metadata = { style: String(style) };
+  return {
+    contents: [{ role: 'user', parts: [part] }],
+    generationConfig: {
+      responseModalities: ['AUDIO'],
+      speechConfig: { voiceConfig: legacyVoice ? { prebuiltVoiceConfig: { voiceName: voice } } : { voice } },
+    },
+  };
+}
+
+/** 장면 하나 생성 → { b64, mime } (base64를 풀지 않고 그대로 돌려줌: Workers CPU 절약) */
+async function ttsOnce(env, { text, voice, style, model, ms = 300000 }) {
+  const key = need(env, 'GEMINI_API_KEY', '제미나이');
+  const started = Date.now();
+  const left = () => ms - (Date.now() - started);
+  try { return await ttsTry(key, { text, voice, style, model }, left); }
+  catch (e) {
+    if (e instanceof GeminiTimeout) throw new UserError(`음성이 ${Math.round(ms / 1000)}초 안에 오지 않아 중단했어요(클로드는 약 60초까지만 기다려요). max_chars를 줄여 장면을 더 잘게 나누거나 delivery="link"로 받아 주세요.`);
+    throw e;
+  }
+}
+
+async function ttsTry(key, { text, voice, style, model }, left) {
+  let res = await geminiOnce(key, model, ttsBody(text, voice, style), left());
+  // 문서 예시가 두 가지 형식(voice / prebuiltVoiceConfig.voiceName)이라, 앞의 형식이 거부되면 다른 형식으로 한 번 더
+  if (res.status === 400 && /voice/i.test(res.d?.error?.message || res.text) && !/^voice(key)?_/i.test(voice)) {
+    const second = await geminiOnce(key, model, ttsBody(text, voice, style, true), left());
+    if (second.status === 200) res = second;
+  }
+  if (res.status !== 200) {
+    if (res.status === 404) throw new UserError(`"${model}" 음성 모델을 찾지 못했어요. 기본값 ${TTS_DEFAULT_MODEL}을 쓰거나 TTS_MODEL 값을 확인해 주세요. (${res.d?.error?.message || res.text.slice(0, 200)})`);
+    throw new UserError(geminiErrorMessage(res.status, res.d, res.text, model));
+  }
+  const d = res.d || {};
+  if (d.promptFeedback?.blockReason) throw new UserError(`제미나이가 대본을 거절했어요 (사유: ${d.promptFeedback.blockReason}).`);
+  const cand = d.candidates?.[0];
+  const p = asArray(cand?.content?.parts).find(x => x.inlineData?.data || x.inline_data?.data);
+  const inline = p?.inlineData || p?.inline_data;
+  if (!inline) throw new UserError(`음성이 오지 않았어요 (종료 사유: ${cand?.finishReason || '알 수 없음'}). 대본이 너무 길면 장면을 더 잘게 나눠 주세요.`);
+  return { b64: inline.data, mime: inline.mimeType || inline.mime_type || 'audio/wav', finish: cand?.finishReason };
+}
+
+function b64ToBytes(b64) {
+  if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(b64);
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/** WAV(또는 헤더 없는 PCM) → { pcm, rate, channels, bits } */
+function wavToPcm(bytes, mime = '') {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const tag = (o) => String.fromCharCode(bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]);
+  if (bytes.length >= 12 && tag(0) === 'RIFF' && tag(8) === 'WAVE') {
+    let rate = 24000, channels = 1, bits = 16, o = 12;
+    while (o + 8 <= bytes.length) {
+      const id = tag(o); let size = dv.getUint32(o + 4, true);
+      if (id === 'fmt ') { channels = dv.getUint16(o + 10, true); rate = dv.getUint32(o + 12, true); bits = dv.getUint16(o + 22, true); }
+      if (id === 'data') {
+        if (size === 0 || size === 0xffffffff || o + 8 + size > bytes.length) size = bytes.length - o - 8; // 스트리밍식 헤더 대비
+        return { pcm: bytes.subarray(o + 8, o + 8 + size), rate, channels, bits };
+      }
+      o += 8 + size + (size % 2);
+    }
+    throw new UserError('WAV 안에서 소리 데이터(data)를 찾지 못했어요.');
+  }
+  const rate = Number(String(mime).match(/rate=(\d+)/)?.[1]) || 24000;
+  return { pcm: bytes, rate, channels: 1, bits: 16 };
+}
+
+function pcmToWav(chunks, rate = 24000, channels = 1, bits = 16) {
+  const len = chunks.reduce((n, c) => n + c.length, 0);
+  const out = new Uint8Array(44 + len);
+  const dv = new DataView(out.buffer);
+  const w = (o, s) => { for (let i = 0; i < 4; i++) out[o + i] = s.charCodeAt(i); };
+  w(0, 'RIFF'); dv.setUint32(4, 36 + len, true); w(8, 'WAVE');
+  w(12, 'fmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, channels, true);
+  dv.setUint32(24, rate, true); dv.setUint32(28, rate * channels * bits / 8, true); dv.setUint16(32, channels * bits / 8, true); dv.setUint16(34, bits, true);
+  w(36, 'data'); dv.setUint32(40, len, true);
+  let o = 44; for (const c of chunks) { out.set(c, o); o += c.length; }
+  return out;
+}
+
+/** 장면 하나의 base64 결과를 그대로 WAV base64로 (이미 WAV면 손대지 않음) */
+function b64AsWav(b64, mime) {
+  if (/wav/i.test(mime) || String(b64).startsWith('UklGR')) return b64; // 'RIFF'
+  const { pcm, rate, channels, bits } = wavToPcm(b64ToBytes(b64), mime);
+  const wav = pcmToWav([pcm], rate, channels, bits);
+  let s = ''; for (let i = 0; i < wav.length; i += 0x8000) s += String.fromCharCode(...wav.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+function audioLink(origin, secret, { texts, voice, style, model }) {
+  const qs = new URLSearchParams();
+  qs.set('v', voice); if (style) qs.set('s', style); if (model !== TTS_DEFAULT_MODEL) qs.set('m', model);
+  for (const t of texts) qs.append('t', t);
+  return `${origin}/audio/${encodeURIComponent(secret)}/?${qs}`;
+}
+
+async function tts(env, a, ctx = {}) {
+  const key = need(env, 'GEMINI_API_KEY', '제미나이');
+  // inline은 클로드 커넥터 응답 시간(약 60초) 안에 끝나야 해서 장면을 더 짧게(약 1분 분량) 나눔
+  const maxChars = Number(a.max_chars) || (a.delivery === 'inline' ? TTS_INLINE_MAX_CHARS : TTS_MAX_CHARS);
+  const scenes = (Array.isArray(a.scenes) && a.scenes.length ? a.scenes.flatMap(s => splitScenes(s, maxChars))
+    : a.split === false ? [splitScenes(a.script, 1e9).join(' ')].filter(Boolean) : splitScenes(a.script, maxChars));
+  if (!scenes.length) throw new UserError('읽을 영어 대본(script)을 넣어 주세요.');
+  const model = String(a.model || env.TTS_MODEL || TTS_DEFAULT_MODEL).trim().replace(/^models\//, '');
+  const style = a.style === '' ? '' : String(a.style || TTS_DEFAULT_STYLE);
+  const { voice, label } = await resolveVoice(key, a.voice);
+  const totalSec = scenes.reduce((n, s) => n + estSeconds(s), 0);
+  const head = `음성 생성 — 모델 ${model} · 목소리 ${label} · 말투 "${style || '(지정 안 함)'}" · 장면 ${scenes.length}개 · 예상 길이 약 ${mmss(totalSec)}`;
+
+  if ((a.delivery || 'link') === 'inline') {
+    const idx = Math.min(Math.max(Number(a.scene) || 1, 1), scenes.length) - 1;
+    const { b64, mime, finish } = await ttsOnce(env, { text: scenes[idx], voice, style, model, ms: Number(env.GEMINI_TIMEOUT_MS) || GEMINI_DEADLINE_MS });
+    const wavB64 = b64AsWav(b64, mime);
+    const bytes = Math.floor(wavB64.length * 3 / 4);
+    const sec = Math.max(0, (bytes - 44) / 48000);
+    const info = `${head}\n장면 ${idx + 1}/${scenes.length} 생성 완료 — WAV 약 ${(bytes / 1048576).toFixed(2)}MB, ${sec.toFixed(1)}초${finish && finish !== 'STOP' ? ` (종료 사유 ${finish})` : ''}\n` +
+      `아래 WAV_BASE64 줄 다음의 한 줄 전체가 WAV 파일(base64)이에요. 예: sed -n '/^WAV_BASE64$/{n;p}' 결과파일 | base64 -d > scene${idx + 1}.wav` +
+      (idx + 1 < scenes.length ? `\n다음 장면은 scene=${idx + 2}로 다시 호출하세요.` : '') + '\n— 음성: Google Gemini API (무료 등급은 대본이 구글 제품 개선에 쓰일 수 있음)';
+    return { content: [{ type: 'text', text: `${info}\nWAV_BASE64\n${wavB64}\nEND_WAV_BASE64` }] };
+  }
+
+  const origin = ctx.origin || '';
+  const secret = String(env.MCP_PATH_SECRET || '').trim();
+  const links = scenes.map((t, i) => `${i + 1}. (${mmss(estSeconds(t))}) ${audioLink(origin, secret, { texts: [t], voice, style, model })}`);
+  const all = audioLink(origin, secret, { texts: scenes, voice, style, model });
+  return `${head}\n\n` +
+    `[장면별 WAV 링크] 링크를 열 때(다운로드할 때) 음성이 만들어져요. 같은 링크를 다시 열면 새로 생성되니(무료 한도 사용, 목소리 결도 조금 달라짐) 한 번만 받으세요.\n` +
+    links.join('\n') +
+    (all.length <= TTS_URL_LIMIT && scenes.length > 1 ? `\n\n[전체 한 파일로 이어 붙인 WAV]\n${all}` : scenes.length > 1 ? '\n\n(대본이 길어 전체 한 파일 링크는 만들지 않았어요. 장면별로 받아 이어 붙이세요.)' : '') +
+    `\n\n받는 방법 예: curl -L -o scene1.wav "<링크>" · 이어 붙이기: ffmpeg -f concat -safe 0 -i list.txt -c copy narration.wav\n` +
+    `링크에 서버 비밀주소가 들어 있으니 남에게 공유하지 마세요. 인터넷이 막힌 환경(예: 클라우드 작업공간)에서는 delivery="inline"으로 장면별 호출하세요.\n` +
+    `— 음성: Google Gemini API (무료 등급은 대본이 구글 제품 개선에 쓰일 수 있음)`;
+}
+
+/** /audio/<비밀주소>/?v=&s=&m=&t=(여러 개) → 장면을 차례로 생성해 하나의 WAV로 */
+async function audioDownload(env, url) {
+  const p = url.searchParams;
+  const texts = p.getAll('t').map(s => s.trim()).filter(Boolean);
+  if (!texts.length) return new Response('대본(t)이 없어요.', { status: 400, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+  const voice = p.get('v') || TTS_DEFAULT_VOICE;
+  const style = p.has('s') ? p.get('s') : TTS_DEFAULT_STYLE;
+  const model = p.get('m') || env.TTS_MODEL || TTS_DEFAULT_MODEL;
+  try {
+    const chunks = []; let fmt = null;
+    for (const text of texts) {
+      const { b64, mime } = await ttsOnce(env, { text, voice, style, model });
+      const w = wavToPcm(b64ToBytes(b64), mime);
+      fmt ||= w; chunks.push(w.pcm);
+    }
+    const wav = pcmToWav(chunks, fmt.rate, fmt.channels, fmt.bits);
+    return new Response(wav, { headers: { 'content-type': 'audio/wav', 'content-disposition': 'attachment; filename="narration.wav"', 'cache-control': 'no-store', ...CORS } });
+  } catch (e) {
+    const msg = e instanceof UserError ? e.message : `서버 내부 오류: ${e?.message || e}`;
+    return new Response(msg, { status: e instanceof UserError ? 502 : 500, headers: { 'content-type': 'text/plain; charset=utf-8', ...CORS } });
+  }
+}
+
+async function ttsVoices(env, a) {
+  const key = need(env, 'GEMINI_API_KEY', '제미나이');
+  const list = await listVoices(key, { search: a.search, pageSize: Math.min(Number(a.count) || 30, 100) });
+  const lines = list.map((v, i) => `${i + 1}. ${v.name}${v.id && v.id !== v.name ? ` [${v.id}]` : ''}` +
+    [v.gender, v.lang, v.accent, v.pitch].filter(Boolean).map(x => ` · ${x}`).join('') + (v.desc ? ` — ${v.desc}` : ''));
+  return cut(`목소리 목록${a.search ? ` (검색 "${a.search}")` : ''} — ${list.length}개\n` + (lines.join('\n') || '(결과 없음)') +
+    `\n\n기본 목소리 30종: ${TTS_PREBUILT.join(', ')}\n출처: Gemini API 목소리 라이브러리(GET /v1beta/voices)`);
+}
+
 /* ===================== 도구 목록 ===================== */
 // 클로드 규칙: 도구 이름·입력값 이름은 영문/숫자/_/-/. 만 가능 (설명은 한글 OK)
 
@@ -499,6 +760,31 @@ const TOOLS = [
     }, required: ['question'] },
     run: (env, a) => askGemini(env, { 질문: a.question, 지시: a.system, 모델: a.model, 최대길이: a.max_tokens, 생각: a.thinking }),
   },
+  {
+    name: 'tts',
+    description: '[음성 생성] 영어 대본을 구글 Gemini TTS로 읽어 WAV(24kHz·모노)로 만듭니다. 장면 표시([Scene 1], ---, # 제목)나 빈 줄로 장면을 나눠 생성합니다. delivery="link"(기본)는 장면별·전체 WAV 다운로드 링크를, delivery="inline"은 장면 하나의 WAV를 base64로 바로 돌려줍니다(인터넷이 막힌 작업공간용, scene으로 장면 번호 지정). 무료 등급은 대본이 구글 제품 개선에 쓰일 수 있으니 개인정보는 넣지 마세요.',
+    inputSchema: { type: 'object', properties: {
+      script: { type: 'string', description: '읽을 영어 대본 전문. 장면은 [Scene 1] / --- / # 제목 줄이나 빈 줄로 구분' },
+      scenes: { type: 'array', items: { type: 'string' }, description: '(선택) 장면별 대본 배열. 주면 script 대신 사용' },
+      voice: { type: 'string', description: `(선택) 목소리 이름 또는 voice_ ID. 기본 ${TTS_DEFAULT_VOICE}. 기본 30종 외 이름은 목소리 라이브러리에서 찾아 씀 (tts_voices로 검색)` },
+      style: { type: 'string', description: `(선택) 말투 지시(짧게). 기본 "${TTS_DEFAULT_STYLE}". 빈 문자열이면 지시 없음` },
+      delivery: { type: 'string', enum: ['link', 'inline'], description: '(선택) link=다운로드 링크(기본), inline=장면 하나를 base64 WAV로 바로' },
+      scene: { type: 'number', description: '(inline 전용) 몇 번째 장면을 만들지 (1부터, 기본 1)' },
+      split: { type: 'boolean', description: '(선택) false면 장면을 나누지 않고 한 번에 생성 (약 10분 이하)' },
+      max_chars: { type: 'number', description: `(선택) 장면 하나의 최대 글자 수, 넘으면 문장 단위로 나눔 (기본 link ${TTS_MAX_CHARS}, inline ${TTS_INLINE_MAX_CHARS})` },
+      model: { type: 'string', description: `(선택) 음성 모델. 기본 ${TTS_DEFAULT_MODEL}` },
+    } },
+    run: (env, a, ctx) => tts(env, a, ctx),
+  },
+  {
+    name: 'tts_voices',
+    description: '[음성 목록] Gemini TTS에서 쓸 수 있는 목소리를 검색합니다(이름·ID·성별·억양·설명). tts 도구의 voice에 이름이나 ID를 넣으세요.',
+    inputSchema: { type: 'object', properties: {
+      search: { type: 'string', description: '(선택) 검색어. 예: Riko, British, narrator, female' },
+      count: { type: 'number', description: '(선택) 최대 개수 (기본 30, 최대 100)' },
+    } },
+    run: (env, a) => ttsVoices(env, a),
+  },
 ];
 
 /* ===================== MCP (Streamable HTTP, stateless) ===================== */
@@ -514,7 +800,7 @@ const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, 
 const rpcResult = (id, result) => ({ jsonrpc: '2.0', id, result });
 const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } });
 
-async function handleRpc(msg, env) {
+async function handleRpc(msg, env, ctx = {}) {
   const { id, method, params } = msg || {};
   if (id === undefined || id === null) return null; // 알림(notification)은 응답 없음
   switch (method) {
@@ -523,7 +809,7 @@ async function handleRpc(msg, env) {
         protocolVersion: params?.protocolVersion || '2025-06-18',
         capabilities: { tools: { listChanged: false } },
         serverInfo: SERVER_INFO,
-        instructions: '윤성님 개인 MCP 서버. 법령은 law_search → law_text 순서로, 부동산 정보(apt_trade, building_register, land_use_plan, land_price)는 주소로 바로 조회하세요. ask_gemini는 구글 제미나이에게 교차검증을 맡길 때 쓰고, 개인정보는 보내지 마세요. 결과의 출처를 답변에 밝혀 주세요.',
+        instructions: '윤성님 개인 MCP 서버. 법령은 law_search → law_text 순서로, 부동산 정보(apt_trade, building_register, land_use_plan, land_price)는 주소로 바로 조회하세요. ask_gemini는 구글 제미나이에게 교차검증을 맡길 때 쓰고, tts는 영어 대본을 음성(WAV)으로 만들 때 쓰세요(목소리 검색은 tts_voices). 개인정보는 보내지 마세요. 결과의 출처를 답변에 밝혀 주세요.',
       });
     case 'ping':
       return rpcResult(id, {});
@@ -533,8 +819,10 @@ async function handleRpc(msg, env) {
       const tool = TOOLS.find(t => t.name === params?.name);
       if (!tool) return rpcError(id, -32602, `없는 도구: ${params?.name}`);
       try {
-        const text = await tool.run(env, params?.arguments || {});
-        return rpcResult(id, { content: [{ type: 'text', text: cut(text) }] });
+        const out = await tool.run(env, params?.arguments || {}, ctx);
+        // 음성(inline)처럼 길이를 자르면 안 되는 결과는 { content } 그대로
+        if (out && typeof out === 'object' && Array.isArray(out.content)) return rpcResult(id, out);
+        return rpcResult(id, { content: [{ type: 'text', text: cut(out) }] });
       } catch (e) {
         const msgText = e instanceof UserError ? e.message : `서버 내부 오류: ${e?.message || e}`;
         return rpcResult(id, { content: [{ type: 'text', text: msgText }], isError: true });
@@ -560,8 +848,16 @@ export default {
       return new Response(
         `my-mcp 서버가 켜져 있어요 (버전 ${SERVER_INFO.version}). 접속 주소는 /mcp/<비밀주소> 입니다.\n도구: ${TOOLS.map(t => t.name).join(', ')}\n\n` +
         `MCP_PATH_SECRET: ${st('MCP_PATH_SECRET')}${note}\n` +
-        `LAW_OC: ${st('LAW_OC')}\nDATA_GO_KR_KEY: ${st('DATA_GO_KR_KEY')}\nVWORLD_KEY: ${st('VWORLD_KEY')}\nGEMINI_API_KEY: ${st('GEMINI_API_KEY')}\nGEMINI_MODEL: ${env.GEMINI_MODEL || `(기본값 ${GEMINI_DEFAULT})`}\n`,
+        `LAW_OC: ${st('LAW_OC')}\nDATA_GO_KR_KEY: ${st('DATA_GO_KR_KEY')}\nVWORLD_KEY: ${st('VWORLD_KEY')}\nGEMINI_API_KEY: ${st('GEMINI_API_KEY')}\nGEMINI_MODEL: ${env.GEMINI_MODEL || `(기본값 ${GEMINI_DEFAULT})`}\nTTS_MODEL: ${env.TTS_MODEL || `(기본값 ${TTS_DEFAULT_MODEL})`}\n`,
         { headers: { 'content-type': 'text/plain; charset=utf-8' } });
+    }
+
+    const au = url.pathname.match(/^\/audio\/([^/]+)\/?$/);
+    if (au) {
+      const sec = String(env.MCP_PATH_SECRET || '').trim();
+      if (!sec || decodeURIComponent(au[1]).trim() !== sec) return new Response('Not found', { status: 404 });
+      if (request.method !== 'GET') return new Response('Method Not Allowed', { status: 405, headers: { allow: 'GET', ...CORS } });
+      return audioDownload(env, url);
     }
 
     const m = url.pathname.match(/^\/mcp\/([^/]+)\/?$/);
@@ -578,13 +874,13 @@ export default {
     try { body = await request.json(); } catch { return json(rpcError(null, -32700, 'JSON 파싱 오류'), 400); }
 
     if (Array.isArray(body)) {
-      const out = (await Promise.all(body.map(b => handleRpc(b, env)))).filter(Boolean);
+      const out = (await Promise.all(body.map(b => handleRpc(b, env, { origin: url.origin })))).filter(Boolean);
       return out.length ? json(out) : new Response(null, { status: 202, headers: CORS });
     }
-    const res = await handleRpc(body, env);
+    const res = await handleRpc(body, env, { origin: url.origin });
     return res ? json(res) : new Response(null, { status: 202, headers: CORS });
   },
 };
 
 // 테스트용 내보내기
-export const _internal = { xmlItems, joCode, lawdCode, splitPnu, flattenArticles, TOOLS, handleRpc };
+export const _internal = { xmlItems, joCode, lawdCode, splitPnu, flattenArticles, TOOLS, handleRpc, splitScenes, wavToPcm, pcmToWav };
